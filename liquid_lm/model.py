@@ -44,6 +44,16 @@ def detach_hidden(hidden):
     return [h.detach() for h in hidden]
 
 
+def _time_slices(sequence):
+    """Share one backward node for temporal views of a sequence.
+
+    Repeated ``sequence[:, t]`` builds a full-sequence zero/scatter gradient
+    for every token. Unbind assembles those gradients once instead, without
+    changing the sequential recurrent updates or allocating forward copies.
+    """
+    return sequence.unbind(dim=1)
+
+
 def clone_float_state(model):
     return {
         k: v.detach().clone()
@@ -592,9 +602,9 @@ class LiquidLanguageModel(nn.Module):
             outputs = []
             # Compiled steps have no Triton branch.
             step_fn = self._step_impl if self._kernel == "triton" else (self._step_fn or self._step_impl)
-            for t in range(seq_len):
+            for x_t, xp_t, tx_t in zip(_time_slices(x), _time_slices(xp_seq), _time_slices(tx_seq)):
                 out_t, hidden = step_fn(
-                    x[:, t, :], xp_seq[:, t, :], tx_seq[:, t, :], hidden, dt, fused, mix_weights, input_projections
+                    x_t, xp_t, tx_t, hidden, dt, fused, mix_weights, input_projections
                 )
                 if not last_token_only:
                     outputs.append(out_t)
@@ -614,7 +624,6 @@ class LiquidLanguageModel(nn.Module):
         layer, so their sequence dimension can be evaluated in parallel.
         """
         hidden = list(hidden)
-        length = x.size(1)
         for index in range(self.recurrent_state_count):
             layer = index % self.num_layers
             cell = self.cells[layer]
@@ -622,16 +631,16 @@ class LiquidLanguageModel(nn.Module):
             state = hidden[index]
             outputs = []
             keep_sequence = index + 1 < self.recurrent_state_count or not last_token_only or self.innovation_memory is not None
-            for t in range(length):
+            for x_t, xp_t, tx_t in zip(_time_slices(x), _time_slices(xp), _time_slices(tx)):
                 if self.use_checkpoint and self.training:
                     state = cp.checkpoint(
-                        cell, state, x[:, t], dt=dt, xp=xp[:, t], tx=tx[:, t],
+                        cell, state, x_t, dt=dt, xp=xp_t, tx=tx_t,
                         fused_w=fused[layer][0], fused_b=fused[layer][1], mix_w=mixes[layer],
                         input_projection=projections[layer], use_reentrant=False,
                     )
                 else:
                     state = cell(
-                        state, x[:, t], dt=dt, xp=xp[:, t], tx=tx[:, t],
+                        state, x_t, dt=dt, xp=xp_t, tx=tx_t,
                         fused_w=fused[layer][0], fused_b=fused[layer][1], mix_w=mixes[layer],
                         input_projection=projections[layer],
                     )
@@ -646,8 +655,8 @@ class LiquidLanguageModel(nn.Module):
             x = output
         if self.innovation_memory is not None:
             outputs = []
-            for t in range(length):
-                output, hidden[self.recurrent_state_count] = self.innovation_memory(x[:, t], hidden[self.recurrent_state_count], dt=dt)
+            for x_t in _time_slices(x):
+                output, hidden[self.recurrent_state_count] = self.innovation_memory(x_t, hidden[self.recurrent_state_count], dt=dt)
                 if not last_token_only:
                     outputs.append(output)
             x = output.unsqueeze(1) if last_token_only else torch.stack(outputs, dim=1)

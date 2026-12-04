@@ -114,6 +114,11 @@ class ResidualFFN(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+# The recurrent batch is small: 1024 elements per CTA leaves most SMs idle at
+# B16/H384. Use more independent activation CTAs without changing reductions.
+_LTC_ELEMENTWISE_BLOCK = 256
+
+
 if _TRITON_AVAILABLE:
 
     @triton.jit
@@ -274,9 +279,10 @@ def _ltc_activations_triton(fused, xp, tx):
                             dtype=torch.promote_types(fused.dtype, xp.dtype))
     tau_hidden = torch.empty((batch, hidden), device=tx.device,
                              dtype=torch.promote_types(fused.dtype, tx.dtype))
-    _ltc_activations_kernel[(triton.cdiv(batch * hidden, 1024),)](
+    block = _LTC_ELEMENTWISE_BLOCK
+    _ltc_activations_kernel[(triton.cdiv(batch * hidden, block),)](
         fused, xp, tx, candidate, tau_hidden, batch * hidden, hidden,
-        *fused.stride(), *xp.stride(), *tx.stride(), BLOCK=1024,
+        *fused.stride(), *xp.stride(), *tx.stride(), BLOCK=block,
     )
     return candidate, tau_hidden
 
@@ -305,12 +311,13 @@ class _LTCActivationsAutograd(torch.autograd.Function):
         grad_tx = grad_fused[:, hidden:] if shared else torch.empty_like(tau_hidden, dtype=tx_dtype)
         gc = grad_candidate if grad_candidate is not None else candidate
         gt = grad_tau_hidden if grad_tau_hidden is not None else tau_hidden
-        _ltc_activations_backward_kernel[(triton.cdiv(batch * hidden, 1024),)](
+        block = _LTC_ELEMENTWISE_BLOCK
+        _ltc_activations_backward_kernel[(triton.cdiv(batch * hidden, block),)](
             candidate, tau_hidden, gc, gt, grad_fused, grad_xp, grad_tx,
             batch * hidden, hidden, *gc.stride(), *gt.stride(),
             HAS_CANDIDATE_GRAD=grad_candidate is not None,
             HAS_TAU_GRAD=grad_tau_hidden is not None,
-            SHARED_GRADS=shared, BLOCK=1024, enable_fp_fusion=False,
+            SHARED_GRADS=shared, BLOCK=block, enable_fp_fusion=False,
         )
         return grad_fused, grad_xp, grad_tx
 

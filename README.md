@@ -83,6 +83,8 @@ provides fixed-size memory and generation cost linear in sequence length.
   validation.
 - Mixed precision (bf16 / fp16 with GradScaler), `torch.compile` for the
   recurrent step, and gradient checkpointing.
+- Opt-in model forward/backward CUDA graphs for training; carried-state,
+  loss, scaler and optimizer handling retain the normal training loop.
 - Loss masking: for dialogues, only the bot response and end-of-example marker
   contribute to loss.
 - Dialogue anchors: some batch windows start exactly at `<|user|>`.
@@ -693,6 +695,36 @@ eager mode. For `--generate-only`, compilation uses evaluation mode.
 `--cuda-graphs` below is a separate whole-token inference backend; choose
 either it or `--compile`.
 
+### Training CUDA graphs (`--train-cuda-graphs`, experimental)
+
+Add `--train-cuda-graphs` to the training command in a reviewed unattended
+recipe to capture the model's forward/backward with autograd-aware CUDA graphs.
+It supports FP32/BF16/FP16, dropout/zoneout, recurrent depth and carried chunks
+with chunk memory. Batches are copied into static graph inputs each call.
+Loss masking, distillation loss, gradient accumulation, GradScaler, clipping,
+optimizer/scheduler updates, EMA, evaluation, checkpoints and controller stops
+keep their ordinary paths. `--cuda-graphs` remains generation/chat only.
+
+This is opt-in runtime state, outside architecture metadata. Specify the flag
+again on resume. It requires CUDA and supports first-order training only;
+`--compile` and `--grad-checkpoint` cannot be combined with it. At most two
+shape/state variants are cached (a forward/backward graph pair for each).
+This runner targets a single training device/process without module or
+parameter gradient hooks.
+Static graph buffers increase VRAM use. First capture includes warmup and can
+take seconds; include it in the run budget. Capture failure restores RNG and
+stream before eager fallback; replay failures propagate. Capture/replay counts,
+time and any fallback reason appear in logs and managed final progress.
+
+```powershell
+python benchmark_training_graphs.py --state-carry 4 --grad-accumulation 2 --pairs 9 --output runs/training_graphs/paired.json
+```
+
+The paired benchmark includes changing resident batches, memory boundaries,
+masked CE, AMP/scaler, accumulation, clipping, fused AdamW, scheduling and EMA.
+It reports first-use costs separately and excludes loading/evaluation/checkpoint
+I/O. See [CONTRIBUTING](CONTRIBUTING.md) for measured conditions and scope.
+
 ### Gradient checkpointing (`--grad-checkpoint`)
 
 Checkpointing is enabled for every cell call. The granularity is very fine, so
@@ -873,6 +905,37 @@ selftest exits with code 2 on a numerical mismatch. Run
 mixed-dtype and full-model gradient comparisons, and `benchmark_gpu.py` for
 model-level timings. Windows was tested with `triton-windows 3.8.0.post28`.
 
+### GPU bottleneck diagnostics
+
+`GPU-Util=100%` reports time with a kernel running, rather than the fraction of
+SMs, Tensor Cores or memory bandwidth used. Small recurrent launches can leave
+many SMs idle. Activation kernels use 256 elements per block: B16/H384 launches
+24 blocks instead of six with 1024 elements. Temporal input/projection views
+share an `unbind` backward, avoiding a full-sequence zero/scatter per token.
+The liquid updates still run in their original order.
+
+```powershell
+python benchmark_gpu_resources.py --precisions fp32 bf16 fp16 --reference-block 1024 --profile --probe-launches --output runs/gpu_resources/sequence.json
+python benchmark_gpu_resources.py --regularized --seq-len 128 --reference-block 1024 --output runs/gpu_resources/regularized.json
+python benchmark_gpu_resources.py --identical-control --output runs/gpu_resources/control.json
+python benchmark_gpu_resources.py --probe-training-graph --output runs/gpu_resources/graph_probe.json
+```
+
+The benchmark alternates matching full training steps against the former view
+and activation-block schedule. It checks logits, states, gradients and optimizer
+updates, excludes setup/JIT and records synchronized wall times. `--profile`
+records CPU operator counts, not GPU durations. `--probe-launches` measures
+isolated FP32 kernels using CUDA events over repeated graph launches, including
+compiler registers/spills and grid sizes. These are not achieved occupancy or
+full-model speedups. Use Nsight Compute for SM, Tensor Core and DRAM counters;
+report missing counter access explicitly. See [CONTRIBUTING](CONTRIBUTING.md)
+for measured conditions and limitations.
+`--probe-training-graph` compares a fixed-shape FP32 step against replay as a
+diagnostic of submission overhead. It excludes data copies, state carry, chunk memory,
+regularization, scaler, clipping, EMA and scheduling; it is not integrated into
+the training CLI. `--cuda-graphs` remains generation/chat only.
+The training backend has its separate `--train-cuda-graphs` flag described above.
+
 ## CLI parameter reference
 
 ### Operating modes
@@ -970,6 +1033,7 @@ model-level timings. Windows was tested with `triton-windows 3.8.0.post28`.
 | `--amp` | `auto` | `auto`, `fp16`, `bf16`, `off` |
 | `--compile` | disabled | Compile recurrent step |
 | `--cuda-graphs` / `--no-cuda-graphs` | disabled | Cached whole-token CUDA generation/chat; incompatible with `--compile` |
+| `--train-cuda-graphs` / `--no-train-cuda-graphs` | disabled | Experimental model forward/backward training graphs; incompatible with `--compile` and `--grad-checkpoint` |
 | `--compile-mode` | `default` | `default`, `reduce-overhead`, `max-autotune` |
 
 ### Checkpoints and logging
@@ -1245,6 +1309,7 @@ liquid_lm/
 ├── __main__.py               # python -m liquid_lm
 ├── cli.py                    # CLI, argument validation, mode dispatch
 ├── cuda_graphs.py            # bounded whole-token inference captures and recovery
+├── training_graphs.py        # bounded first-order training captures and recovery
 ├── data.py                   # corpus readers, cleaning and dialogue parsing
 ├── inference.py              # generation-only and interactive chat
 ├── job_control.py            # epoch-boundary checkpoint/stop bridge
@@ -1262,6 +1327,7 @@ tests/
 ├── test_regressions.py       # sequence, masking, resume and numerical regressions
 ├── test_audit.py             # KD, checkpoint writes, prefill and AMP state
 ├── test_cuda_graphs.py       # graph parity, RNG recovery, cache lifetime and fallback
+├── test_training_graphs.py   # AMP/accumulation/carry parity and training CLI graphs
 ├── test_gpu.py               # CUDA parity, AMP, scaler and checkpoint tests
 ├── test_recurrent_depth.py   # shared weights, independent streams and checkpoint depth
 ├── test_unattended_jobs.py   # detached completion, deadlines, cancellation and native stops
@@ -1274,6 +1340,7 @@ tests/
 benchmark_model.py            # CPU forward/backward, generation and KD
 benchmark_gpu.py              # synchronized CPU/CUDA/Triton/compiled comparisons
 benchmark_cuda_graphs.py      # paired complete-generation eager/CUDA Graph timings
+benchmark_training_graphs.py  # paired training updates with TBPTT, AMP, masking and EMA
 benchmark_triton_tail.py       # isolated LTC tail forward/backward
 benchmark_innovation.py       # synthetic associative recall with parameter control
 benchmark_memory_validation.py # ablations, overwrite/query tasks and time budgets
@@ -1305,6 +1372,21 @@ missing package never breaks unrelated parts of the program.
 python -m unittest discover -s tests -v
 python benchmark_gpu.py --device both --cases train_realistic16 generate128 --precisions fp32 --threads 1 --warmup 3 --repeats 7 --output runs/benchmark_torch.json
 ```
+
+### Training graph follow-up: 21 October 2026
+
+The CUDA suite passed **153/153** with no skips. CPU-only PyTorch 2.14.1+cpu
+passed **120** with **33 expected skips**; the standalone 18-case Triton checker
+also passed. The new training graphs were checked across LTC/CfC, carried
+memory, depth recurrence, masking, accumulation, FP16 overflow, RNG recovery,
+managed stop/resume and subsequent graph inference.
+
+On RTX 5050 Laptop/PyTorch 2.11.0+cu128, paired warm update speedups were
+10.54x/20.34x/10.56x in FP32/BF16/FP16 for H384/L2/V1024, B16/T64, carry4,
+accumulation2, compact memory, dropout/zoneout, fused AdamW and EMA. Weights
+matched exactly after 13 updates. Setup took 3.84-4.52 seconds; static buffers
+use extra VRAM. Loading, evaluation and checkpoint I/O were excluded.
+Conditions, commands and limitations are in [CONTRIBUTING](CONTRIBUTING.md).
 
 ### v3.8 publication validation: 21 October 2026
 

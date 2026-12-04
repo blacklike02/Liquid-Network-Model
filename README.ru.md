@@ -84,6 +84,8 @@ Time-Constant и Closed-form Continuous-time) на PyTorch. Код органи�
   валидации.
 - Смешанная точность (bf16 / fp16 с GradScaler), `torch.compile` для
   рекуррентного шага и gradient checkpointing.
+- Опциональные CUDA graphs для forward/backward модели при обучении;
+  перенос состояния, loss, scaler и оптимизатор сохраняют обычный цикл.
 - Маскирование лосса: для диалогов в лосс входят только ответ бота и маркер
   конца примера.
 - Диалоговые якоря: часть окон батча начинается ровно с `<|user|>`.
@@ -702,6 +704,37 @@ eager-режим. Для `--generate-only` компиляция идёт в ре
 Описанный ниже `--cuda-graphs` — отдельный режим для полного шага инференса;
 выберите его либо `--compile`.
 
+### CUDA graphs для обучения (`--train-cuda-graphs`, экспериментально)
+
+Добавь `--train-cuda-graphs` к команде обучения в проверенном автономном рецепте,
+чтобы захватить forward/backward модели с поддержкой autograd. Поддерживаются
+FP32/BF16/FP16, dropout/zoneout, повторные проходы и carried chunks с chunk
+memory. Новые батчи копируются в статические входы при каждом вызове.
+Маска loss, дистилляционный loss, gradient accumulation, GradScaler, clipping,
+обновления оптимизатора/scheduler, EMA, оценка, чекпоинты и остановки контроллера
+сохраняют обычный путь. `--cuda-graphs` остаётся флагом генерации/чата.
+
+Режим включается явно и не входит в метаданные архитектуры. При resume укажи
+флаг снова. Нужна CUDA; поддерживается обучение с градиентами первого порядка.
+Совмещать с `--compile` и `--grad-checkpoint` нельзя. Кэш содержит максимум
+два варианта формы/состояния, каждый с парой forward/backward-графов.
+Режим рассчитан на один процесс/устройство без хуков модулей и градиентов
+параметров.
+Статические буферы увеличивают расход VRAM. Первый захват включает прогрев и
+может занимать секунды; учти его в бюджете запуска. При ошибке захвата RNG и
+stream восстанавливаются перед eager fallback; ошибки replay передаются наружу.
+Счётчики захватов/replay, время и причина fallback доступны в логах и итоговом
+progress автономного задания.
+
+```powershell
+python benchmark_training_graphs.py --state-carry 4 --grad-accumulation 2 --pairs 9 --output runs/training_graphs/paired.json
+```
+
+Парный замер включает смену резидентных батчей, границы памяти, masked CE,
+AMP/scaler, accumulation, clipping, fused AdamW, scheduler и EMA. Затраты первого
+вызова записываются отдельно; загрузка, оценка и сохранение чекпоинтов исключены.
+Условия и ограничения приведены в [CONTRIBUTING](CONTRIBUTING.md).
+
 ### Gradient checkpointing (`--grad-checkpoint`)
 
 Checkpointing включается на каждый вызов ячейки. Гранулярность очень мелкая,
@@ -884,6 +917,38 @@ tokens/sec всей модели в обоих режимах. Проверь я
 модели запусти `python tests/check_triton_mixed.py --output runs/triton_correctness.json`,
 для скорости модели — `benchmark_gpu.py`. На Windows проверен `triton-windows 3.8.0.post28`.
 
+### Диагностика узких мест GPU
+
+`GPU-Util=100%` показывает долю времени с работающим ядром, а не долю занятых
+SM, Tensor Cores или пропускной способности памяти. Маленькие рекуррентные
+запуски могут оставлять многие SM без работы. Ядра активаций используют 256
+элементов на блок: при B16/H384 запускаются 24 блока вместо шести при 1024
+элементах. Временные представления входов и проекций используют общий backward
+`unbind`, устраняя обнуление/сборку градиента всей последовательности на каждом
+токене. Порядок liquid-обновлений сохранён.
+
+```powershell
+python benchmark_gpu_resources.py --precisions fp32 bf16 fp16 --reference-block 1024 --profile --probe-launches --output runs/gpu_resources/sequence.json
+python benchmark_gpu_resources.py --regularized --seq-len 128 --reference-block 1024 --output runs/gpu_resources/regularized.json
+python benchmark_gpu_resources.py --identical-control --output runs/gpu_resources/control.json
+python benchmark_gpu_resources.py --probe-training-graph --output runs/gpu_resources/graph_probe.json
+```
+
+Бенчмарк чередует одинаковые полные шаги обучения с прежним расписанием
+представлений и блоков активаций. Проверяются логиты, состояния, градиенты и
+обновления оптимизатора; подготовка/JIT исключены, время синхронизируется.
+`--profile` записывает счётчики CPU-операций, а не время GPU-ядер.
+`--probe-launches` измеряет отдельные FP32-ядра CUDA-событиями через повторные
+запуски графов, записывает регистры/spills компилятора и размеры сеток. Это не
+достигнутая occupancy и не ускорение всей модели. Для счётчиков SM, Tensor Cores
+и DRAM нужен Nsight Compute; отсутствие доступа следует указывать явно.
+Условия замеров и ограничения приведены в [CONTRIBUTING](CONTRIBUTING.md).
+`--probe-training-graph` сравнивает FP32-шаг фиксированной формы с replay для
+диагностики накладных расходов подачи работы. Копирование данных, state carry, chunk memory,
+регуляризация, scaler, clipping, EMA и scheduler исключены; интеграции в CLI
+обучения нет. `--cuda-graphs` по-прежнему предназначен для генерации/чата.
+У рабочего режима обучения отдельный флаг `--train-cuda-graphs`, описанный выше.
+
 ## Справочник параметров CLI
 
 ### Режимы работы
@@ -981,6 +1046,7 @@ tokens/sec всей модели в обоих режимах. Проверь я
 | `--amp` | `auto` | `auto`, `fp16`, `bf16`, `off` |
 | `--compile` | выключено | Компилировать рекуррентный шаг |
 | `--cuda-graphs` / `--no-cuda-graphs` | выключено | Кэш полного шага CUDA-генерации/чата; несовместим с `--compile` |
+| `--train-cuda-graphs` / `--no-train-cuda-graphs` | выключено | Экспериментальные forward/backward-графы обучения; несовместим с `--compile` и `--grad-checkpoint` |
 | `--compile-mode` | `default` | `default`, `reduce-overhead`, `max-autotune` |
 
 ### Чекпоинты и логирование
@@ -1260,6 +1326,7 @@ liquid_lm/
 ├── __main__.py               # python -m liquid_lm
 ├── cli.py                    # CLI, проверка аргументов и выбор режима
 ├── cuda_graphs.py            # ограниченный кэш графов генерации и восстановление
+├── training_graphs.py        # ограниченный кэш графов обучения и восстановление
 ├── data.py                   # чтение и очистка корпуса, разбор диалогов
 ├── inference.py              # генерация и интерактивный чат
 ├── job_control.py            # сохранение и остановка на границе эпохи
@@ -1276,6 +1343,7 @@ tests/
 ├── test_regressions.py       # последовательности, маски, resume и численная устойчивость
 ├── test_audit.py             # KD, запись чекпоинтов, prefill и AMP state
 ├── test_cuda_graphs.py       # эквивалентность графов, RNG, кэш и fallback
+├── test_training_graphs.py   # AMP/accumulation/carry и CLI обучения с графами
 ├── test_gpu.py               # CUDA parity, AMP, scaler и checkpoint
 ├── test_recurrent_depth.py   # общие веса, отдельные состояния и число проходов
 ├── test_unattended_jobs.py   # автономное завершение, дедлайны, отмена и остановка
@@ -1284,6 +1352,7 @@ tests/
 benchmark_model.py            # CPU forward/backward, генерация и KD
 benchmark_gpu.py              # синхронизированные CPU/CUDA/Triton/compiled замеры
 benchmark_cuda_graphs.py      # парные замеры полной генерации eager/CUDA Graphs
+benchmark_training_graphs.py  # парные обновления с TBPTT, AMP, маской loss и EMA
 benchmark_triton_tail.py       # отдельный LTC tail forward/backward
 .github/workflows/
 └── tests.yml                 # запуск тестов на CPU
@@ -1311,6 +1380,22 @@ benchmark_triton_tail.py       # отдельный LTC tail forward/backward
 python -m unittest discover -s tests -v
 python benchmark_gpu.py --device both --cases train_realistic16 generate128 --precisions fp32 --threads 1 --warmup 3 --repeats 7 --output runs/benchmark_torch.json
 ```
+
+### Проверка графов обучения: 21 октября 2026
+
+На CUDA прошли **153/153 теста** без пропусков. На CPU-only PyTorch 2.14.1+cpu
+прошли **120**, ещё **33 ожидаемо пропущены**; отдельная проверка Triton прошла
+все 18 сценариев. Новый режим проверен на LTC/CfC, переносе памяти, повторных
+проходах, масках loss, accumulation, FP16 overflow, восстановлении RNG,
+автономной остановке/resume и последующей графовой генерации.
+
+На RTX 5050 Laptop/PyTorch 2.11.0+cu128 парные ускорения прогретого обновления
+составили 10,54x/20,34x/10,56x для FP32/BF16/FP16: H384/L2/V1024, B16/T64,
+carry4, accumulation2, компактная память, dropout/zoneout, fused AdamW и EMA.
+После 13 обновлений веса совпали точно. Подготовка заняла 3,84-4,52 секунды;
+статические буферы требуют дополнительной VRAM. Загрузка, оценка и запись
+чекпоинтов исключены. Условия, команды и ограничения — в
+[CONTRIBUTING](CONTRIBUTING.md).
 
 ### Проверка v3.8 перед публикацией: 21 октября 2026
 

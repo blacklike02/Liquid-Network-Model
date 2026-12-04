@@ -75,6 +75,26 @@ class TritonFusionTests(unittest.TestCase):
                 self.assertEqual(torch.count_nonzero(inactive_slice).item(), 0)
                 self.assertTrue(torch.isfinite(fused.grad).all().item())
 
+    def test_activation_launch_tiling_preserves_outputs_and_gradients_exactly(self):
+        dtypes = [torch.float32, torch.float16]
+        if torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+        for dtype in dtypes:
+            with self.subTest(dtype=dtype):
+                values = [torch.randn(16, 768, device="cuda", dtype=dtype),
+                          torch.randn(16, 3, 384, device="cuda", dtype=dtype)[:, 1],
+                          torch.randn(16, 768, device="cuda", dtype=dtype)[:, ::2]]
+                probes = [torch.randn(384, 16, device="cuda", dtype=dtype).T for _ in range(2)]
+                results = []
+                for block in (1024, 256):
+                    inputs = [x.detach().requires_grad_() for x in values]
+                    with patch.object(layers, "_LTC_ELEMENTWISE_BLOCK", block):
+                        outputs = layers._ltc_activations_triton_autograd(*inputs)
+                        grads = torch.autograd.grad(outputs, inputs, probes)
+                    results.append((*outputs, *grads))
+                for before, after in zip(*results):
+                    torch.testing.assert_close(before, after, atol=0, rtol=0)
+
     def test_tanh_backward_preserves_native_rounding(self):
         dtypes = [torch.float32, torch.float16]
         if torch.cuda.is_bf16_supported():

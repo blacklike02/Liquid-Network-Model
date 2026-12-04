@@ -35,6 +35,8 @@ module layout:
 
 - `model.py`: language model, generation, checkpoint I/O and architecture keys.
 - `cuda_graphs.py`: bounded inference captures, static session buffers and RNG-safe recovery.
+- `training_graphs.py`: bounded autograd-aware training captures, AMP cache
+  ownership, independent accumulation/carried-state buffers and capture recovery.
 - `echo_jobs.py`, `job_control.py`, `job_process.py`: standalone recipe controller,
   native checkpoint/stop bridge and owned subprocess trees.
 - `examples/unattended_training.json`: example CUDA/BF16/Triton recipe requiring
@@ -87,6 +89,10 @@ module layout:
   deadlines, finalization, cancellation and native checkpoint-before-stop.
 - `benchmark_cuda_graphs.py`: paired full-generation timings with first-use
   capture overhead reported separately.
+- `benchmark_training_graphs.py`: paired TBPTT/AMP/optimizer/EMA steps with
+  changing resident inputs, cold costs, numerical checks and graph A/A control.
+- `tests/test_training_graphs.py`: carried memory, gradient accumulation,
+  AMP overflow, RNG, cache lifecycle, failed capture and native CLI round trips.
 
 ## Tests and reproducible measurements
 
@@ -317,6 +323,214 @@ declared tolerances and metrics to JSON. Run GPU checks sequentially. The tail
 microbenchmark measures only the LTC update kernel; use `benchmark_gpu.py` for
 model-level claims. `benchmark_model.py` training timings exclude the optimizer
 and have a different scope from `benchmark_gpu.py`.
+
+### Training CUDA Graph integration: 21 October 2026
+
+`--train-cuda-graphs` is an opt-in execution backend for model forward/backward,
+using `torch.cuda.make_graphed_callables`. It is separate from the existing
+generation/chat-only `--cuda-graphs`. The ordinary loop keeps chunk-memory
+reads/writes, truncation, loss/KD/masking, gradient accumulation/normalization,
+GradScaler overflow handling, clipping, optimizer/LR/EMA, validation, checkpoint
+selection and epoch-boundary controller stops. No architecture key, model
+parameter or checkpoint tensor meaning changes. Resume enables this runtime
+backend only when the flag is passed again.
+The underlying API is described in
+[PyTorch's partial-network capture documentation](https://docs.pytorch.org/docs/stable/notes/cuda.html#partial-network-capture).
+
+The loop owns at most two cached input/state variants, each with forward and
+backward graphs. Captured weight packing/casting reads current parameters at
+each replay; ordinary optimizer and EMA updates do not require recapture.
+Structural/device/dtype/settings changes invalidate the cache. Capture warmup
+restores CPU/CUDA RNG and stream; an invalidated capture switches to eager after
+restoration, while replay errors propagate. The log and managed final progress
+record actual captures/replays, setup time and a fallback reason. CUDA, recent
+PyTorch autograd-aware graph APIs and first-order training are required;
+`--compile` and `--grad-checkpoint` are explicitly incompatible.
+
+Three implementation details preserve training semantics:
+
+- Each forward owns a freshly cleared autocast cache. Native leaf-weight casts
+  are shared within that forward, preserving AMP gradient-sum rounding; cached
+  casts from warmup or a previous weight update cannot freeze parameter values.
+- New accumulated parameter gradients get independent storage after their first
+  accumulation. Otherwise Autograd can adopt a static graph gradient buffer,
+  and a later replay can overwrite a previous chunk/span's contribution.
+- Small carried states are cloned out of graph output buffers. Memory reads in
+  the next chunk save those states for parameter gradients; later replay must
+  preserve their values until backward. Vocabulary logits remain borrowed for
+  the current loss/backward only. TBPTT states are detached at the same boundary.
+
+`benchmark_training_graphs.py` used RTX 5050 Laptop (20 SMs, 8 GB), Windows,
+driver 616.56, PyTorch 2.11.0+cu128, Triton Windows 3.8.0.post28, one intra-op and
+interop CPU thread, TF32 off and unlocked clocks. GPU workloads were sequential.
+Both arms include the earlier unbind/activation-tiling improvements. Matching
+weights, data and RNG; one cold update, three warmups, nine adjacent alternating
+pairs. Cold costs include warmup/capture and diagnostic snapshots; warm timings
+synchronize both boundaries.
+
+H=embedding=384, L2, V1024, 2,573,318 parameters, B16/T64, carry4,
+accumulation2, compact memory S3/D64, FFN off, dropout .05 and zoneout .1.
+Each measured update handles 8192 token positions from changing resident
+batches, with every seventh target masked. Include input copies into graphs,
+memory boundaries, forward, summed CE, backward, valid-token normalization,
+clipping, fused AdamW, dynamic LR and EMA. FP16 uses GradScaler (scale 1024).
+Data loading/host transfers, evaluation and checkpoint I/O are excluded.
+
+| Precision | Eager median, ms | Graph median, ms | Median paired speedup | Paired IQR | Faster pairs / 9 |
+|---|---:|---:|---:|---|---:|
+| FP32 | 3924.30 | 366.59 | 10.541x | 10.446-10.786 | 9 |
+| BF16 | 4681.82 | 230.60 | 20.339x | 18.773-21.091 | 9 |
+| FP16 | 2021.04 | 190.26 | 10.557x | 10.384-11.205 | 9 |
+
+The median is computed from adjacent ratios, not from the marginal medians.
+CPU/device conditions drifted between precisions: compare the paired arms
+within each row rather than inferring a precision ranking from these runs.
+Each arm completed 13 optimizer updates. Initial outputs, states and gradients,
+and final parameters, matched exactly in all three cases. Final RNG states
+matched for every measured pair. Each graph arm captured two pairs and replayed
+104 chunks, without fallback. These are controlled implementation results,
+not evidence of improved language quality, long-run stability or a whole-job
+speedup including loading/evaluation/checkpoint writes.
+
+Capture setup for the two state variants totalled 3.84/4.52/4.52 seconds in
+FP32/BF16/FP16. Graph cold-update times were 4.22/4.79/4.79 seconds. Include this
+cost in unattended budgets. Static activation/gradient pools also consume VRAM
+between updates; caching is bounded, and callers can retain the eager backend
+when the model/corpus leaves insufficient headroom.
+
+A BF16 graph/graph A/A control gave 0.996x paired (IQR 0.992-0.997x).
+A separate memory probe reserved 302 MiB in the candidate's two private graph
+pools. This is allocator-reserved private-pool space, not a complete native vs
+graph peak difference; both benchmark models, optimizers and EMA were resident.
+Its single timing pair is not used as a performance claim.
+
+Validation: full CUDA discovery passed **153/153**, zero skips, in 192.840 s;
+CPU-only PyTorch 2.14.1+cpu passed **120**, with **33 expected skips**, in
+54.360 s. Skips are 32 CUDA cases and one optional-tokenizers check. The separate
+**18-case Triton checker passed**. Native CLI checks covered managed BF16
+training with a partial accumulation group, checkpoint-before-stop, resume and
+subsequent CUDA Graph inference. Focused post-audit checks also cover rejection
+of parameter gradient hooks and recovery when a later capture fails after an
+earlier graph was already cached. Compiler/CUPTI/driver conditions are recorded
+separately from throughput; no SM/Tensor Core utilization percentages are claimed.
+
+An earlier manual AMP linear/cast prototype preserved outputs, gradients and
+weights exactly but gave only 0.966x/0.988x paired BF16/FP16 throughput, so it was
+not integrated. Kernel/cast counts alone do not establish a speed improvement.
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE='1'
+$env:OMP_NUM_THREADS='1'
+$env:MKL_NUM_THREADS='1'
+$env:TRITON_CACHE_DIR=Join-Path (Get-Location) 'runs/training_graphs/cache/triton'
+$env:TORCHINDUCTOR_CACHE_DIR=Join-Path (Get-Location) 'runs/training_graphs/cache/inductor'
+python benchmark_training_graphs.py --precisions fp32 bf16 fp16 --state-carry 4 --grad-accumulation 2 --pairs 9 --warmup 3 --output runs/training_graphs/paired.json
+python benchmark_training_graphs.py --precisions bf16 --state-carry 4 --grad-accumulation 2 --pairs 9 --warmup 3 --identical-control --output runs/training_graphs/control.json
+python benchmark_training_graphs.py --precisions bf16 --state-carry 4 --grad-accumulation 2 --pairs 1 --warmup 1 --output runs/training_graphs/memory_probe.json
+```
+
+### GPU resource audit: 21 October 2026
+
+`benchmark_gpu_resources.py` compares the former temporal slicing/activation
+tiling with shared unbind views and 256-element activation blocks. The model
+equations, parameter/state layout and RNG order are preserved. Temporal views
+no longer build a full-sequence zero/scatter gradient for every token. This
+applies to token-major, sequence-batched and checkpointed execution, including
+the experimental associative stream. Tail reductions retain their original
+tiling and arithmetic.
+
+The test machine was RTX 5050 Laptop (20 SMs, 8 GB), driver 616.56, PyTorch
+2.11.0+cu128, Triton Windows 3.8.0.post28, one CPU thread, TF32 disabled and
+unlocked GPU clocks. GPU workloads ran sequentially. These adjacent alternating
+pairs used matching initialization, inputs and RNG, five warmups and 11 measured
+pairs. Timings include forward, CE, backward and fused AdamW, excluding model
+construction, JIT, transfers, loading, clipping, EMA, evaluation and checkpoint
+I/O. FP16 used GradScaler (initial scale 1024); every expected update occurred.
+
+H=embedding=384, L2, V1024, 2,467,846 parameters, B16. The T64 case uses sequence
+batching with zero dropout/zoneout. The T128 case has dropout=0.05, zoneout=0.1,
+which retains the token-major schedule to preserve stochastic behavior.
+FFNs and chunk memory are off in both workloads.
+
+| Workload | Precision | Before median, ms | After median, ms | Median paired speedup | Faster pairs / 11 |
+|---|---|---:|---:|---:|---:|
+| T64, sequence batching | FP32 | 168.55 | 148.44 | 1.151x | 11 |
+| T64, sequence batching | BF16 | 193.30 | 170.72 | 1.143x | 11 |
+| T64, sequence batching | FP16 | 193.33 | 173.42 | 1.103x | 11 |
+| T128, dropout/zoneout | FP32 | 465.21 | 428.58 | 1.098x | 9 |
+| T128, dropout/zoneout | BF16 | 509.49 | 493.62 | 1.031x | 10 |
+| T128, dropout/zoneout | FP16 | 542.72 | 512.60 | 1.050x | 11 |
+
+Speedup is the median of adjacent ratios, not a quotient of the two marginal
+medians. Identical-code T64 controls gave 0.994x/1.021x/0.997x in FP32/BF16/FP16;
+BF16's control IQR was 0.950-1.066x. The regularized BF16 gain is close to that
+noise. A BF16 checkpointed FFN1 case gave only 1.017x (4/7 faster, IQR
+0.957-1.077x), so no clear checkpointed speedup is established. Pre-update
+logits, states and all parameter gradients matched exactly in these A/B cases.
+This does not establish improved held-out quality or long-run training stability.
+
+CPU operator counts for T64 FP32 changed from 256 temporal `select_backward`
+calls to zero, `zeros` from 261 to five and `zero_` from 267 to 11. The removed
+zero buffers alone represent 384 MiB of logical writes per step; actual DRAM
+traffic was not measured. Peak live activation/gradient memory changed little.
+Remaining work includes 777 matrix calls per FP32 step; BF16 has 811 dtype-copy
+calls, including 256 copies of shape [768,384] around the packed recurrent
+projection. Their CPU times are dispatch measurements, not kernel durations.
+
+An isolated FP32 activation probe at B16/H384 measured 1.585 us at BLOCK1024
+versus 0.931 us at BLOCK256. The grid increases from six to 24 CTAs; compiler
+registers fall from 40 to 24 per thread, with zero spills. Output bits matched.
+The probe uses CUDA events over graphs of 64 repeated launches, 16 replays per
+sample and five samples, excluding JIT. Grid size bounds possible SM coverage;
+it does not measure achieved occupancy. B1/B64/B128 and tail probes are also
+available; tail block changes showed small rounding differences and were not
+applied. A faster isolated kernel does not imply the same full-model speedup.
+
+A fixed-shape FP32 training graph diagnostic measured 146.01 ms eager versus
+16.75 ms replay (8.744x paired), with exactly matching weights after 17 updates.
+Capture took 116.55 ms, excluded from the warm timings.
+It includes forward/CE/backward/fused AdamW on identical inputs; data copies,
+state carry, chunk memory, regularization, scaler, clipping, EMA and scheduler are excluded.
+This initial diagnostic demonstrated substantial submission/launch overhead;
+the separate training integration above followed it. It was not a whole-job
+speedup. The CLI's `--cuda-graphs` option remains generation/chat only.
+B64/T64 BF16 separately observed about
+21.1k tokens/s versus B16's 6.0k; these have unequal batch/token budgets and
+were measured in separate runs, so this is scaling evidence rather than a
+controlled training-quality or speedup claim. Batch defaults were not changed.
+
+`nvidia-smi` GPU utilization measures time with at least one kernel running,
+not the fraction of SM/Tensor Core/DRAM capacity used
+([NVIDIA definition](https://docs.nvidia.com/deploy/nvidia-smi/index.html#utilization)).
+Nsight Compute 2026.3.1 returned `ERR_NVGPUCTRPERM` here; PyTorch CUPTI returned
+`CUPTI_ERROR_INVALID_DEVICE`, so achieved occupancy, Tensor Core throughput,
+DRAM utilization and GPU kernel duration breakdowns are unavailable. Do not
+infer percentages for them from CPU profiles. NVIDIA documents enabling
+performance-counter access or running the profiler as administrator
+([counter access](https://developer.nvidia.com/ERR_NVGPUCTRPERM)). No driver
+settings were changed for this audit.
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE='1'
+$env:OMP_NUM_THREADS='1'
+$env:MKL_NUM_THREADS='1'
+$env:TRITON_CACHE_DIR=Join-Path (Get-Location) 'runs/gpu_resources/cache/triton'
+$env:TORCHINDUCTOR_CACHE_DIR=Join-Path (Get-Location) 'runs/gpu_resources/cache/inductor'
+python benchmark_gpu_resources.py --precisions fp32 bf16 fp16 --pairs 11 --warmup 5 --reference-block 1024 --profile --output runs/gpu_resources/sequence.json
+python benchmark_gpu_resources.py --precisions fp32 bf16 fp16 --pairs 11 --warmup 5 --reference-block 1024 --regularized --seq-len 128 --profile --output runs/gpu_resources/regularized.json
+python benchmark_gpu_resources.py --precisions fp32 bf16 fp16 --pairs 11 --warmup 5 --identical-control --output runs/gpu_resources/control.json
+python benchmark_gpu_resources.py --probe-launches --probe-training-graph --pairs 11 --output runs/gpu_resources/probes.json
+python benchmark_gpu_resources.py --precisions bf16 --batch-size 64 --pairs 11 --warmup 5 --reference-block 1024 --output runs/gpu_resources/batch64.json
+python benchmark_gpu_resources.py --precisions bf16 --checkpoint --ffn-mult 1 --pairs 7 --warmup 4 --reference-block 1024 --output runs/gpu_resources/checkpoint.json
+```
+
+Validation: **145/145 tests passed** in 72.934 s on the CUDA environment, with
+no skips; the separate **18-case mixed-dtype Triton checker passed**. Added
+regressions compare the old view schedule across LTC/CfC, depth recurrence,
+checkpointing, carried chunks, compact/associative memory, stochastic masks,
+noncontiguous inputs and last-token readout. Activation tiling has an exact
+FP32/BF16/FP16 output/gradient comparison against BLOCK1024. CPU-only PyTorch
+was not separately retested in this audit.
 
 ### Retained feature revision
 

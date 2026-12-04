@@ -41,6 +41,7 @@ from .model import (
     save_checkpoint,
 )
 from .optim import make_optimizer, make_scheduler
+from .training_graphs import TrainingCudaGraphs
 from .tokenizer import (
     _HAS_TOKENIZERS,
     build_tokenizer,
@@ -626,6 +627,13 @@ def _run_training(args, device, resources):
     amp_dtype = resolve_amp_dtype(device, args.amp)
     scaler = make_grad_scaler(amp_dtype == torch.float16, device)
     print(f"[AMP] {'Enabled: ' + str(amp_dtype) if amp_dtype is not None else 'Disabled'}")
+    train_graphs = None
+    if getattr(args, "train_cuda_graphs", False):
+        if args.compile:
+            raise ValueError("Training CUDA graphs cannot combine with --compile")
+        train_graphs = TrainingCudaGraphs(base_model, amp_dtype)
+        resources.callback(train_graphs.close)
+        print("[TRAIN GRAPHS] Enabled for model forward/backward; loss and optimizer stay eager.")
 
     teacher = None
     if args.teacher_checkpoint:
@@ -743,8 +751,13 @@ def _run_training(args, device, resources):
                 yk = y_span[:, k * args.seq_len : (k + 1) * args.seq_len]
                 hidden = chunk_memory_read(base_model, hidden, memory)
 
+                # The graph wrapper owns its AMP cache and precision context.
+                # Loss/scaler stay outside capture so masking, accumulation,
+                # dynamic scales and optimizer-skip handling retain their path.
+                graphed = train_graphs(xk, hidden) if train_graphs is not None else None
                 with autocast_context(device, amp_dtype):
-                    logits, hidden = model(xk, hidden=hidden)
+                    logits, hidden = model(xk, hidden=hidden) if graphed is None else graphed
+                    del graphed
                     raw_loss, sum_loss, valid_count = masked_cross_entropy(
                         logits.reshape(-1, vocab_size), yk.reshape(-1),
                     )
@@ -981,6 +994,11 @@ def _run_training(args, device, resources):
             print(f"[EARLY STOP] {args.patience} эпох без улучшения.")
             break
 
+    train_graph_stats = train_graphs.stats() if train_graphs is not None else None
+    if train_graph_stats is not None:
+        print(f"[TRAIN GRAPHS] {json.dumps(train_graph_stats, sort_keys=True)}")
+        if control is not None:
+            managed_metrics["training_cuda_graphs"] = train_graph_stats
     resources.close()
 
     if control is not None:
@@ -1048,6 +1066,7 @@ def _run_training(args, device, resources):
         "multi_tau": args.multi_tau,
         "local_conv": args.local_conv,
         "grad_checkpoint": args.grad_checkpoint,
+        "training_cuda_graphs": train_graph_stats,
         "tokens_per_sec_last_epoch": round(tokens_per_sec, 1),
     }
     Path("training_info.json").write_text(

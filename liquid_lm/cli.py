@@ -187,6 +187,11 @@ def build_parser():
                         help="Cache complete one-token CUDA inference graphs, including chunk memory. "
                              "For generation/chat only; sampling stays eager. Incompatible with --compile. "
                              "Unsupported captures fall back to eager decode.")
+    parser.add_argument("--train-cuda-graphs", action=argparse.BooleanOptionalAction, default=False,
+                        help="Experimental CUDA graphs for training model forward/backward. "
+                             "Loss, scaler, optimizer and carried-state boundaries stay eager. "
+                             "Requires CUDA; incompatible with --compile and --grad-checkpoint. "
+                             "Capture costs and static buffers can increase startup time/VRAM.")
     parser.add_argument(
         "--compile-mode", type=str,
         choices=["default", "reduce-overhead", "max-autotune"],
@@ -335,10 +340,16 @@ def main():
         parser.error("--cuda-graphs and --compile are separate inference backends; choose one")
     if args.cuda_graphs and not (args.generate_only or args.chat or args.chat_repl):
         parser.error("--cuda-graphs is for --generate-only, --chat or --chat-repl")
+    if args.train_cuda_graphs and (args.generate_only or args.chat or args.chat_repl or args.cuda_graphs):
+        parser.error("--train-cuda-graphs is a training backend; use --cuda-graphs for inference")
+    if args.train_cuda_graphs and (args.compile or args.grad_checkpoint):
+        parser.error("--train-cuda-graphs cannot combine with --compile or --grad-checkpoint")
     set_trust_checkpoints(args.trust_checkpoint)
 
     set_seed(args.seed)
     device = choose_device(args.device)
+    if args.train_cuda_graphs and device.type != "cuda":
+        parser.error("--train-cuda-graphs requires CUDA")
     print_device_info(device)
 
     if args.selftest_triton:
