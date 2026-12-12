@@ -14,14 +14,34 @@ import weakref
 import torch
 from torch import nn
 
-from .cuda_graphs import cuda_amp_settings, cuda_precision_settings
+from .cuda_graphs import cuda_amp_settings, cuda_backend_flags, cuda_precision_settings
 
 
 class _TrainingChunk(nn.Module):
     def __init__(self, model, amp_dtype):
         super().__init__()
-        self.model = model
+        # Weak ownership: make_graphed_callables retains this wrapper (and its
+        # autograd closure) inside the cached entry, so a strong reference
+        # here would keep the model alive after the registry drops it.
+        self._model = weakref.ref(model)
         self.amp_dtype = amp_dtype
+
+    @property
+    def model(self):
+        resolved = self._model()
+        if resolved is None:
+            raise RuntimeError("The training model was released")
+        return resolved
+
+    def parameters(self, recurse=True):
+        # make_graphed_callables snapshots wrapper.parameters() as the
+        # autograd input surface for param gradients. Delegate to the
+        # weakly-held model so capture sees the real leaves without the
+        # cached entry strongly retaining the model module.
+        return self.model.parameters(recurse=recurse)
+
+    def buffers(self, recurse=True):
+        return self.model.buffers(recurse=recurse)
 
     def forward(self, tokens, *hidden):
         # Own a fresh cache for every warmup/capture. Sharing native leaf-weight
@@ -57,7 +77,7 @@ def _model_signature(model):
                      tuple((name, getattr(m, name)) for name in settings if hasattr(m, name)))
                     for m in model.modules())
     return (tensors, modules, model._kernel, model._sequence_batching, id(model._step_fn),
-            cuda_precision_settings(), torch.backends.cudnn.enabled,
+            cuda_precision_settings(), cuda_backend_flags(), torch.backends.cudnn.enabled,
             torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic,
             torch.are_deterministic_algorithms_enabled())
 
@@ -97,12 +117,19 @@ class TrainingCudaGraphs:
         self.disabled_reason = None
 
     def close(self):
+        """Release captured graphs and hooks; the runner stays reusable.
+
+        Resetting ``disabled_reason``/``_signature`` means a later call
+        re-attempts capture instead of staying permanently eager with no
+        explanation. Counters are kept as lifetime diagnostics.
+        """
         for handle in self._grad_handles:
             handle.remove()
         self._grad_handles.clear()
         self._owned_grads.clear()
         self._entries.clear()
         self._signature = None
+        self.disabled_reason = None
         # make_graphed_callables creates a wrapper/forward closure cycle.
         gc.collect()
 
@@ -181,8 +208,13 @@ class TrainingCudaGraphs:
             raise ValueError("Training graph inputs must be on the model's CUDA device")
         if any(t.device != tokens.device for t in inputs):
             raise ValueError("Training graph inputs must share one CUDA device")
-        if any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
-               for m in model.modules()):
+        hooks_module = torch.nn.modules.module
+        if (any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+                for m in model.modules())
+                or getattr(hooks_module, "_global_forward_hooks", None)
+                or getattr(hooks_module, "_global_forward_pre_hooks", None)
+                or getattr(hooks_module, "_global_backward_hooks", None)
+                or getattr(hooks_module, "_global_backward_pre_hooks", None)):
             raise ValueError("Training CUDA graphs require modules without hooks")
         if any(p._backward_hooks for p in model.parameters()):
             raise ValueError("Training CUDA graphs require parameters without gradient hooks")
@@ -199,7 +231,9 @@ class TrainingCudaGraphs:
                 gc.collect()
             try:
                 entry = self._capture(model, inputs)
-            except (RuntimeError, NotImplementedError) as exc:
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as exc:
                 self.disabled_reason = str(exc)
                 warnings.warn(f"Training CUDA graph capture failed; using eager: {exc}", RuntimeWarning)
             else:

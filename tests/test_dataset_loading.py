@@ -12,8 +12,10 @@ import numpy as np
 import torch
 
 from liquid_lm import data
+from liquid_lm.data import DIALOGUE_SPECIAL_TOKENS
 from liquid_lm.tokenizer import (
-    BPETokenizer, _HAS_TOKENIZERS, encode_corpus, encode_corpus_split,
+    BPETokenizer, CharTokenizer, _HAS_TOKENIZERS, _LEGACY_RESERVED_TOKENS,
+    build_tokenizer, encode_corpus, encode_corpus_split, tokenizer_from_config,
 )
 from liquid_lm.training import get_batch, restore_resume_data_settings
 
@@ -39,12 +41,13 @@ class DatasetReaderTests(unittest.TestCase):
                 path.write_text(json.dumps(obj), encoding="utf-8-sig")
                 self.assertEqual(data.load_one_file(path)[0], expected)
 
-    def test_jsonl_rejects_invalid_utf8_instead_of_deleting_bytes(self):
+    def test_jsonl_decodes_invalid_utf8_robustly_instead_of_deleting_bytes(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "broken.jsonl"
             path.write_bytes(b'{"text":"bad\xfftext"}\n')
-            with self.assertRaisesRegex(ValueError, "valid UTF-8"):
-                data.jsonl_to_text(path)
+            text = data.jsonl_to_text(path)
+            self.assertIn("bad", text)
+            self.assertIn("text", text)
 
     def test_malformed_jsonl_line_retains_documented_raw_fallback(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -140,6 +143,41 @@ class DatasetSplitTests(unittest.TestCase):
     def test_unknown_policy_fails_explicitly(self):
         with self.assertRaisesRegex(ValueError, "Unknown data split policy"):
             encode_corpus_split(_UnevenTokenizer(), "AAAA", 0.2, "typo")
+
+    def test_char_tokenizer_ids_stable_across_save_load_roundtrip(self):
+        tokenizer = CharTokenizer.train(" abcdefghij")
+        restored = CharTokenizer.from_config(tokenizer.to_config())
+        self.assertEqual(restored.char_to_idx, tokenizer.char_to_idx)
+        self.assertEqual(restored.idx_to_char, tokenizer.idx_to_char)
+        for text in (" abc", "hij cab", "a"):
+            self.assertEqual(restored.encode(text), tokenizer.encode(text))
+            self.assertEqual(restored.decode(restored.encode(text)), text)
+
+    @unittest.skipUnless(_HAS_TOKENIZERS, "optional tokenizers not installed")
+    def test_bpe_reserved_fim_ids_and_roundtrip_stability(self):
+        # Historical FIM tokens keep IDs 6,7,8 (after <unk>=0, <pad>=1 and
+        # the four dialogue specials 2..5); removing them would change
+        # token meanings for existing checkpoints.
+        self.assertEqual(_LEGACY_RESERVED_TOKENS,
+                         ["<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"])
+        self.assertEqual(DIALOGUE_SPECIAL_TOKENS,
+                         ["<|user|>", "<|bot|>", "<|system|>", "<|end|>"])
+        tokenizer = build_tokenizer("hello world hello liquid model training data " * 100, "bpe", 300)
+        expected = {"<unk>": 0, "<pad>": 1, "<|user|>": 2, "<|bot|>": 3,
+                    "<|system|>": 4, "<|end|>": 5, "<|fim_prefix|>": 6,
+                    "<|fim_suffix|>": 7, "<|fim_middle|>": 8}
+        for token, token_id in expected.items():
+            with self.subTest(token=token):
+                self.assertEqual(tokenizer.token_to_id(token), token_id)
+                self.assertEqual(tokenizer.encode(token), [token_id])
+                self.assertEqual(tokenizer.decode([token_id]), token)
+        restored = tokenizer_from_config(tokenizer.to_config())
+        self.assertEqual(restored.vocab_size, tokenizer.vocab_size)
+        for token, token_id in expected.items():
+            self.assertEqual(restored.token_to_id(token), token_id)
+        for text in ("hello world", "liquid model training", "hello liquid world"):
+            self.assertEqual(restored.encode(text), tokenizer.encode(text))
+            self.assertEqual(restored.decode(restored.encode(text)), text)
 
     @unittest.skipUnless(_HAS_TOKENIZERS, "optional tokenizers not installed")
     def test_real_bpe_validation_only_unicode_roundtrip_and_no_crossing(self):

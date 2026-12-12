@@ -159,8 +159,9 @@ class TrainingFailureTests(unittest.TestCase):
     def test_invalid_preview_settings_fail_before_training(self):
         with patch("sys.argv", ["liquid_text_model.py", "--device", "cpu", "--temperature", "nan"]), \
              patch("liquid_lm.cli.run_training") as train:
-            with self.assertRaisesRegex(ValueError, "temperature"):
+            with self.assertRaises(SystemExit) as caught:
                 main()
+            self.assertEqual(caught.exception.code, 2)
             train.assert_not_called()
 
     def test_nonfinite_gradient_never_reaches_optimizer(self):

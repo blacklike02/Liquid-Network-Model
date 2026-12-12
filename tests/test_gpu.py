@@ -89,6 +89,9 @@ class CudaRegressionTests(unittest.TestCase):
         yield torch.float16
         if torch.cuda.is_bf16_supported():
             yield torch.bfloat16
+        else:
+            # Record the omission instead of silently skipping bf16 coverage.
+            self._bf16_unsupported = True
 
     def assert_finite_gradients(self, model):
         gradients = [(name, parameter.grad) for name, parameter in model.named_parameters()
@@ -202,6 +205,7 @@ class CudaRegressionTests(unittest.TestCase):
     def test_amp_fp16_bf16_train_with_adamw_and_muon(self):
         tokens = torch.randint(0, 23, (2, 6), device=self.device)
         targets = torch.randint(0, 23, tokens.shape, device=self.device)
+        self._bf16_unsupported = False
         for dtype in self.amp_dtypes():
             for optimizer_name in ("adamw", "muon"):
                 for gate in ("ltc", "cfc"):
@@ -231,6 +235,9 @@ class CudaRegressionTests(unittest.TestCase):
                             self.training_step(model, optimizer, tokens, targets, dtype, scaler)
                         self.assertFalse(torch.equal(previous, model.embedding.weight))
                         self.assertTrue(all(torch.isfinite(p).all().item() for p in model.parameters()))
+        if getattr(self, "_bf16_unsupported", False):
+            with self.subTest(dtype=torch.bfloat16):
+                self.skipTest("bf16 not supported on this CUDA device; bf16 AMP subtests omitted")
 
     def test_real_grad_scaler_overflow_skips_entire_optimizer(self):
         tokens = torch.randint(0, 23, (2, 4), device=self.device)
@@ -305,6 +312,7 @@ class CudaRegressionTests(unittest.TestCase):
     def test_amp_chunk_memory_accepts_carried_low_precision_hidden(self):
         tokens = torch.randint(0, 23, (2, 12), device=self.device)
         targets = torch.randint(0, 23, tokens.shape, device=self.device)
+        self._bf16_unsupported = False
         for dtype in self.amp_dtypes():
             for gate in ("ltc", "cfc"):
                 with self.subTest(dtype=dtype, gate=gate):
@@ -314,6 +322,21 @@ class CudaRegressionTests(unittest.TestCase):
                     logits, _, memory = self.run_memory_chunks(model, tokens, targets, dtype)
                     self.assertTrue(torch.isfinite(logits).all().item())
                     self.assertTrue(memory.is_cuda)
+                    # Strengthened: CPU torch reference with identical chunked
+                    # loop must match logits (AMP tolerance), not just finite.
+                    cpu_model = LiquidLanguageModel(**self.model_options(
+                        gate_mode=gate, memory_slots=2, norm_type="rms",
+                    )).train()
+                    cpu_model.load_state_dict(
+                        {k: v.detach().cpu() for k, v in model.state_dict().items()})
+                    cpu_tokens = tokens.cpu()
+                    cpu_targets = targets.cpu()
+                    cpu_logits, _, _ = self.run_memory_chunks(cpu_model, cpu_tokens, cpu_targets, dtype)
+                    tol = dict(rtol=2e-2, atol=2e-3) if dtype == torch.bfloat16 else dict(rtol=3e-3, atol=5e-4)
+                    torch.testing.assert_close(logits.cpu().float(), cpu_logits.float(), **tol)
+        if getattr(self, "_bf16_unsupported", False):
+            with self.subTest(dtype=torch.bfloat16):
+                self.skipTest("bf16 not supported on this CUDA device; bf16 AMP subtests omitted")
 
     def test_cuda_checkpoint_restores_optimizer_scheduler_scaler_and_cpu_weights(self):
         tokens = torch.randint(0, 23, (2, 6), device=self.device)
@@ -384,6 +407,69 @@ class CudaRegressionTests(unittest.TestCase):
                     actual = gpu.generate(**options, device=self.device)
                     self.assertEqual(len(actual), 6)
                     self.assertEqual(actual, expected)
+
+
+class CpuAmpChunkMemoryParityTests(unittest.TestCase):
+    """CPU analog of the CUDA AMP chunk-memory test: runs without CUDA so
+    the parity assertion is exercised on CPU-only CI. The CUDA class above
+    additionally checks GPU-vs-CPU parity when a device is present."""
+
+    def test_cpu_amp_chunk_memory_matches_fp32_reference(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            for gate in ("ltc", "cfc"):
+                with self.subTest(dtype=dtype, gate=gate):
+                    torch.manual_seed(112)
+                    options = dict(
+                        vocab_size=23, embedding_dim=16, hidden_size=16, num_layers=2,
+                        ode_unfolds=1, dropout=0.0, zoneout=0.0, tie_weights=True,
+                        residual=True, local_conv=True, multi_tau=True,
+                        ffn_mult=1.0, norm_type="rms", gate_mode=gate, memory_slots=2,
+                    )
+                    reference = LiquidLanguageModel(**options).train()
+                    amp_model = copy.deepcopy(reference)
+                    tokens = torch.randint(0, 23, (2, 12))
+                    targets = torch.randint(0, 23, tokens.shape)
+
+                    def run(model, use_dtype):
+                        hidden = None
+                        memory = chunk_memory_reset(model, tokens.size(0), torch.device("cpu"))
+                        pieces = []
+                        for start in range(0, tokens.size(1), 3):
+                            hidden = chunk_memory_read(model, hidden, memory)
+                            with autocast_context(torch.device("cpu"), use_dtype):
+                                logits, hidden = model(tokens[:, start:start + 3], hidden=hidden)
+                                loss = F.cross_entropy(
+                                    logits.float().reshape(-1, 23), targets[:, start:start + 3].reshape(-1)) / 4
+                            loss.backward()
+                            pieces.append(logits.detach())
+                            if start + 3 < tokens.size(1):
+                                memory = chunk_memory_write(model, hidden, memory).detach()
+                                self.assertFalse(memory.requires_grad)
+                            hidden = detach_hidden(hidden)
+                            self.assertTrue(all(not h.requires_grad for h in hidden))
+                        return torch.cat(pieces, dim=1)
+
+                    expected = run(reference, None)
+                    actual = run(amp_model, dtype)
+                    self.assertTrue(torch.isfinite(actual).all().item())
+                    if dtype == torch.float32:
+                        torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-4, atol=2e-5)
+                    else:
+                        # Same bounds as the CUDA AMP test: recurrence amplifies
+                        # bf16 rounding, so bound relative L2 and max abs error.
+                        error = (actual.float() - expected).norm() / expected.norm().clamp_min(1e-8)
+                        max_error = (actual.float() - expected).abs().max().item()
+                        self.assertLess(error.item(), 0.05)
+                        self.assertLess(max_error, 0.02)
+                    for (name, p), (_, q) in zip(reference.named_parameters(), amp_model.named_parameters()):
+                        self.assertIsNotNone(p.grad, name)
+                        self.assertIsNotNone(q.grad, name)
+                        self.assertTrue(torch.isfinite(q.grad).all(), name)
+                        if dtype == torch.float32:
+                            torch.testing.assert_close(q.grad, p.grad, atol=2e-4, rtol=2e-3, msg=name)
+                        else:
+                            grad_error = (q.grad.float() - p.grad.float()).norm() / p.grad.float().norm().clamp_min(1e-8)
+                            self.assertLess(grad_error.item(), 0.35, name)
 
 
 if __name__ == "__main__":

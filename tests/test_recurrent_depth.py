@@ -117,6 +117,47 @@ class RecurrentDepthTests(unittest.TestCase):
         tokens = torch.randint(0, 23, (1, 5))
         torch.testing.assert_close(model(tokens)[0], restored(tokens)[0], rtol=0, atol=0)
 
+    def test_cpu_depth_amp_training_matches_torch_reference(self):
+        # CPU analog of the CUDA depth test below: recurrent-depth chunked
+        # training under CPU autocast must match a deepcopy reference in
+        # logits and gradients, not merely stay finite. On CPU set_kernel
+        # ("triton") falls back to torch, so this also pins that fallback.
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                torch.manual_seed(99)
+                reference = make(memory_slots=3, memory_dim=8).train()
+                chunked = copy.deepcopy(reference)
+                self.assertEqual(chunked.set_kernel("triton"), "torch")
+                chunked.set_sequence_batching(True)
+                tokens = torch.randint(0, 23, (2, 8))
+                targets = tokens.roll(-1, 1)
+
+                def run(model):
+                    state = None
+                    memory = chunk_memory_reset(model, 2, torch.device("cpu"))
+                    pieces = []
+                    for _ in range(2):
+                        state = chunk_memory_read(model, state, memory)
+                        with torch.autocast("cpu", dtype=dtype, enabled=dtype != torch.float32):
+                            logits, state = model(tokens, state)
+                            loss = torch.nn.functional.cross_entropy(
+                                logits.float().flatten(0, 1), targets.flatten())
+                        loss.backward()
+                        pieces.append(logits.detach())
+                        memory = chunk_memory_write(model, state, memory)
+                        state = [x.detach() for x in state]
+                    return torch.cat(pieces, dim=1)
+
+                expected = run(reference)
+                actual = run(chunked)
+                tol = dict(rtol=2e-4, atol=2e-5) if dtype == torch.float32 else dict(rtol=2e-2, atol=2e-3)
+                torch.testing.assert_close(actual.float(), expected.float(), **tol)
+                for (name, p), (_, q) in zip(reference.named_parameters(), chunked.named_parameters()):
+                    self.assertIsNotNone(p.grad, name)
+                    self.assertIsNotNone(q.grad, name)
+                    self.assertTrue(torch.isfinite(q.grad).all(), name)
+                    torch.testing.assert_close(q.grad, p.grad, atol=tol["atol"] * 10, rtol=tol["rtol"] * 10, msg=name)
+
     @unittest.skipUnless(torch.cuda.is_available() and _TRITON_AVAILABLE, "CUDA/Triton required")
     def test_cuda_depth_amp_training_and_memory(self):
         for dtype in (torch.float32, torch.bfloat16):

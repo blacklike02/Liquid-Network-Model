@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import time
 from pathlib import Path
@@ -39,17 +40,22 @@ def timed(fn, device, repeats=7, inner=5):
 
 def performance(device):
     result = {"normalization": [], "memory": [], "full_model": []}
-    for rows in (1, 256, 8192):
+    for row_index, rows in enumerate((1, 256, 8192)):
         x = torch.randn(rows, 384, device=device)
         native = RMSNorm(384).to(device)
         def old():
             xf = x.float()
             return xf * (xf.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * native.weight
         with torch.inference_mode():
+            # Alternate which implementation is timed first per row count to
+            # reduce clock/order bias (paired-alternating invariant).
+            if row_index % 2:
+                native_t, explicit_t = timed(lambda: native(x), device, inner=30), timed(old, device, inner=30)
+            else:
+                explicit_t, native_t = timed(old, device, inner=30), timed(lambda: native(x), device, inner=30)
             result["normalization"].append(dict(rows=rows,
                 max_error=float((native(x) - old()).abs().max()),
-                explicit=timed(old, device, inner=30),
-                native=timed(lambda: native(x), device, inner=30)))
+                explicit=explicit_t, native=native_t))
     for name, module in (("legacy", ChunkMemory(384, 4)),
                          ("compact", CompactChunkMemory(384, 4, 64))):
         module = module.to(device)
@@ -70,8 +76,10 @@ def performance(device):
         model = LiquidLanguageModel(vocab_size=4096, embedding_dim=384, hidden_size=384,
             num_layers=2, dropout=0, zoneout=0, ffn_mult=1,
             norm_type=norm, memory_slots=slots, memory_dim=width).to(device)
+        kernel_actual = None
         if device.type == "cuda":
-            model.set_kernel("triton")
+            kernel_actual = model.set_kernel("triton")
+            assert kernel_actual == "triton", f"requested triton kernel, got {kernel_actual!r}"
         model.set_sequence_batching(True)
         tokens = torch.randint(0, 4096, (8, 128), device=device)
         def train(model=model):
@@ -85,7 +93,7 @@ def performance(device):
                 if index < 3:
                     memory = chunk_memory_write(model, hidden, memory)
                 hidden = detach_hidden(hidden)
-        workloads.append((dict(norm=norm, slots=slots, memory_dim=width,
+        workloads.append((dict(norm=norm, slots=slots, memory_dim=width, kernel=kernel_actual,
             parameters=sum(p.numel() for p in model.parameters())), train))
     for _, fn in workloads:
         fn()
@@ -157,7 +165,7 @@ def learning(device, steps, seeds):
                 memory_dim=8 if enabled else 0).to(device)
             model.load_state_dict(base_state, strict=False)
             if device.type == "cuda":
-                model.set_kernel("triton")
+                assert model.set_kernel("triton") == "triton", "requested triton kernel unavailable"
             optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
             started = time.perf_counter()
             for step in range(steps):
@@ -181,7 +189,7 @@ def learning(device, steps, seeds):
                        training_seconds=seconds, final_training_loss=loss,
                        heldout_accuracy=accuracy, shuffled_memory_accuracy=corrupted)
             results.append(row)
-            print(json.dumps(row), flush=True)
+            print(json.dumps(row, allow_nan=False), flush=True)
     return results
 
 
@@ -197,10 +205,19 @@ def main():
     if args.steps < 1:
         parser.error("--steps must be positive")
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
+    # Pin TF32 off like sibling benchmarks so timings are comparable.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     device = torch.device(args.device)
     result = dict(torch=torch.__version__, device=str(device),
                   gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-                  cpu_threads=1, tf32=torch.backends.cuda.matmul.allow_tf32,
+                  cpu_threads=1, tf32_matmul=torch.backends.cuda.matmul.allow_tf32,
+                  tf32_cudnn=torch.backends.cudnn.allow_tf32,
+                  tf32=torch.backends.cuda.matmul.allow_tf32,
                   timing="warm wall time, synchronized; excludes loading/compilation",
                   learning_protocol="RMSNorm in both arms; four 8-token chunks, detached boundaries; 512 fresh examples per seed; "
                       "equal updates and common core initialization; unequal parameter/time budgets; "
@@ -208,11 +225,15 @@ def main():
     if not args.skip_performance:
         result["performance"] = performance(device)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
     print("Metadata/results saved", flush=True)
     if not args.skip_learning:
         result["learning"] = learning(device, args.steps, args.seeds)
-        args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        for row in result["learning"]:
+            for key in ("training_seconds", "final_training_loss", "heldout_accuracy", "shuffled_memory_accuracy"):
+                if not math.isfinite(row[key]):
+                    raise RuntimeError(f"nonfinite learning metric {key}={row[key]}")
+        args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
     print(args.output)
 
 

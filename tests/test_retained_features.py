@@ -12,8 +12,10 @@ from liquid_lm.cli import build_parser
 from liquid_lm.layers import (ChunkMemory, CompactChunkMemory, LiquidCell, ResidualFFN,
                               RMSNorm, _TRITON_AVAILABLE,
                               chunk_memory_read, chunk_memory_reset, chunk_memory_write)
+from liquid_lm.inference import _load_for_inference
 from liquid_lm.model import (LiquidLanguageModel, create_model_from_config, detach_hidden,
-                             load_model_state_compat, save_checkpoint)
+                             load_checkpoint_raw, load_inference_checkpoint,
+                             load_model_state_compat, save_checkpoint, validate_retired_config)
 from liquid_lm.tokenizer import CharTokenizer
 from liquid_lm.training import restore_resume_data_settings
 
@@ -50,6 +52,69 @@ class NativeRMSNormTests(unittest.TestCase):
         self.assertTrue(torch.autograd.gradcheck(module, (x,)))
         output = module(torch.zeros_like(x))
         torch.testing.assert_close(output, torch.zeros_like(x), rtol=0, atol=0)
+
+class CfcKernelSelectionTests(unittest.TestCase):
+    def test_cfc_never_selects_triton_kernel(self):
+        # CfC uses the Torch path; set_kernel("triton") must fall back to
+        # torch for cfc models and _use_triton_tail must stay False even
+        # if a cell kernel is forced to "triton".
+        for gate in ("cfc", "ltc"):
+            with self.subTest(gate=gate):
+                model = LiquidLanguageModel(23, 12, 12, 1, gate_mode=gate, dropout=0., zoneout=0.).eval()
+                selected = model.set_kernel("triton")
+                if gate == "cfc":
+                    self.assertEqual(selected, "torch")
+                    self.assertTrue(all(cell.kernel == "torch" for cell in model.cells))
+                cell = model.cells[0]
+                cell.kernel = "triton"
+                self.assertFalse(cell._use_triton_tail(torch.randn(2, 12)))
+                if gate == "cfc":
+                    # Forced triton on a CfC cell still takes the torch step:
+                    # output must match the unforced cell exactly.
+                    import copy as _copy
+                    reference = _copy.deepcopy(model)
+                    reference.cells[0].kernel = "torch"
+                    tokens = torch.randint(0, 23, (2, 4))
+                    with torch.inference_mode():
+                        self.assertTrue(torch.equal(model(tokens)[0], reference(tokens)[0]))
+
+
+class GradientHorizonTests(unittest.TestCase):
+    def test_carried_chunks_extend_context_without_cross_chunk_grad_edges(self):
+        # Carrying chunks extends forward context; gradients must not flow
+        # across chunk boundaries (memory is detached, hidden is detached
+        # between chunks in the training loop).
+        torch.manual_seed(0)
+        model = LiquidLanguageModel(23, 16, 16, 2, dropout=0, zoneout=0,
+                                    memory_slots=3, memory_dim=8).train()
+        tokens = torch.randint(0, 23, (2, 4))
+        memory = chunk_memory_reset(model, 2, torch.device("cpu"))
+        hidden = chunk_memory_read(model, None, memory)
+        _, hidden = model(tokens, hidden)
+        self.assertTrue(any(h.grad_fn is not None for h in hidden))
+        memory = chunk_memory_write(model, hidden, memory)
+        self.assertFalse(memory.requires_grad)
+        self.assertIsNone(memory.grad_fn)
+        detached = detach_hidden(hidden)
+        self.assertTrue(all(h.grad_fn is None and not h.requires_grad for h in detached))
+        # Next chunk reads detached memory: its loss backward must not
+        # populate gradients through the first chunk's graph. Free the
+        # first graph by backwarding it, then verify chunk-2 backward
+        # leaves first-chunk-only parameters' grads untouched by chunk 1.
+        model.zero_grad(set_to_none=True)
+        hidden2 = chunk_memory_read(model, detached, memory)
+        logits2, _ = model(tokens, hidden2)
+        self.assertIsNotNone(logits2.grad_fn)
+        logits2.square().mean().backward()
+        # Memory read projections receive gradients within chunk 2...
+        for name in ("chunk_memory.summarize.weight", "chunk_memory.read_gate.weight"):
+            grad = dict(model.named_parameters())[name].grad
+            self.assertIsNotNone(grad, name)
+        # ...but the written history itself carries no grad edge: memory
+        # tensor remains detached after the read.
+        self.assertFalse(memory.requires_grad)
+        self.assertIsNone(memory.grad_fn)
+
 
 class CompactMemoryTests(unittest.TestCase):
     def test_empty_memory_is_an_exact_identity_even_with_invalid_payload(self):
@@ -125,6 +190,50 @@ class CompactMemoryTests(unittest.TestCase):
             module = CompactChunkMemory(384, slots, 64)
             self.assertEqual(sum(p.numel() for p in module.parameters()), expected)
         self.assertEqual(CompactChunkMemory(12, 2, 64).memory_dim, 12)
+
+    def test_full_chunked_cpu_training_matches_torch_reference(self):
+        # CPU analog of the CUDA chunked-training test below. Chunk memory
+        # reads/writes between chunks change the function, so the reference
+        # is the identical chunked loop on a deepcopy (checkpointed vs not):
+        # logits and gradients must match, not merely stay finite.
+        import copy as _copy
+        for gate in ("ltc", "cfc"):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(gate=gate, dtype=dtype):
+                    torch.manual_seed(17)
+                    reference = LiquidLanguageModel(23, 16, 16, 2, dropout=0, zoneout=0,
+                        norm_type="rms", memory_slots=3, memory_dim=8,
+                        ffn_mult=0.5, gate_mode=gate, use_checkpoint=True).train()
+                    chunked = _copy.deepcopy(reference)
+                    chunked.use_checkpoint = False
+                    tokens = torch.randint(0, 23, (2, 12))
+                    targets = tokens.roll(-1, 1)
+
+                    def run_chunked(model):
+                        hidden, memory = None, chunk_memory_reset(model, 2, torch.device("cpu"))
+                        pieces = []
+                        for start in range(0, 12, 3):
+                            hidden = chunk_memory_read(model, hidden, memory)
+                            part = tokens[:, start:start + 3]
+                            with torch.autocast("cpu", dtype=dtype, enabled=dtype != torch.float32):
+                                logits, hidden = model(part, hidden)
+                                loss = torch.nn.functional.cross_entropy(
+                                    logits.float().flatten(0, 1), targets[:, start:start + 3].flatten())
+                            loss.backward()
+                            pieces.append(logits.detach())
+                            memory = chunk_memory_write(model, hidden, memory)
+                            hidden = detach_hidden(hidden)
+                        return torch.cat(pieces, dim=1)
+
+                    expected = run_chunked(reference)
+                    actual = run_chunked(chunked)
+                    tol = dict(rtol=2e-4, atol=2e-5) if dtype == torch.float32 else dict(rtol=2e-2, atol=2e-3)
+                    torch.testing.assert_close(actual.float(), expected.float(), **tol)
+                    for (name, p), (_, q) in zip(reference.named_parameters(), chunked.named_parameters()):
+                        self.assertIsNotNone(p.grad, name)
+                        self.assertIsNotNone(q.grad, name)
+                        self.assertTrue(torch.isfinite(q.grad).all(), name)
+                        torch.testing.assert_close(q.grad, p.grad, atol=tol["atol"] * 10, rtol=tol["rtol"] * 10, msg=name)
 
     @unittest.skipUnless(torch.cuda.is_available() and _TRITON_AVAILABLE, "CUDA/Triton required")
     def test_full_chunked_cuda_training_with_amp_and_checkpointing(self):
@@ -242,6 +351,76 @@ class RetainedConfigurationTests(unittest.TestCase):
                 create_model_from_config(23, dict(config, **change), torch.device("cpu"))
         with self.assertRaisesRegex(ValueError, "retired FIM"):
             restore_resume_data_settings(SimpleNamespace(), dict(fim_rate=0.5))
+
+    def _rms_checkpoint_payload(self):
+        config = dict(embedding_dim=12, hidden_size=12, num_layers=1,
+                      dropout=0., zoneout=0., tie_weights=True, residual=True,
+                      multi_tau=True, local_conv=True)
+        model = LiquidLanguageModel(23, **config).eval()
+        optimizer = torch.optim.AdamW(model.parameters())
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.)
+        tokenizer = CharTokenizer.train(" abcdefghijklmnopqrstuv")
+        args = SimpleNamespace(**config)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rms.pt"
+            save_checkpoint(path, model, optimizer, scheduler, None, 0, 0,
+                            3., 3., 3., tokenizer, args)
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+        return model, payload
+
+    def test_resume_path_rejects_layernorm_and_missing_norm_without_mutation(self):
+        # load_checkpoint_raw only deserializes; the resume boundary is
+        # validate_retired_config (training.py) before any model is built or
+        # loaded. A rejected payload must leave a pre-built model untouched.
+        model, payload = self._rms_checkpoint_payload()
+        before = {key: tensor.clone() for key, tensor in model.state_dict().items()}
+        for label, mutation in (("layer", {"norm_type": "layer"}),
+                                ("missing", {}),
+                                ("none", {"norm_type": None})):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                bad_config = dict(payload["config"])
+                bad_config.pop("norm_type", None)
+                bad_config.update(mutation)
+                bad = dict(payload, config=bad_config)
+                path = Path(directory) / "bad.pt"
+                torch.save(bad, path)
+                raw = load_checkpoint_raw(path, torch.device("cpu"))
+                self.assertEqual(raw["config"].get("norm_type"), mutation.get("norm_type"))
+                with self.assertRaisesRegex(ValueError, "not explicitly RMSNorm"):
+                    validate_retired_config(raw["config"])
+                with self.assertRaisesRegex(ValueError, "not explicitly RMSNorm"):
+                    create_model_from_config(23, raw["config"], torch.device("cpu"))
+                for key, value in model.state_dict().items():
+                    torch.testing.assert_close(value, before[key], rtol=0, atol=0)
+
+    def test_generation_path_rejects_layernorm_and_missing_norm_without_mutation(self):
+        # load_inference_checkpoint strips training state but does not itself
+        # validate normalization; _load_for_inference must reject via
+        # create_model_from_config before load_model_state_compat mutates
+        # any model. Drive the real inference loader end to end.
+        model, payload = self._rms_checkpoint_payload()
+        before = {key: tensor.clone() for key, tensor in model.state_dict().items()}
+        for label, mutation in (("layer", {"norm_type": "layer"}),
+                                ("missing", {}),
+                                ("none", {"norm_type": None})):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                bad_config = dict(payload["config"])
+                bad_config.pop("norm_type", None)
+                bad_config.update(mutation)
+                bad = dict(payload, config=bad_config)
+                path = Path(directory) / "bad.pt"
+                torch.save(bad, path)
+                loaded = load_inference_checkpoint(path)
+                self.assertNotIn("optimizer_state", loaded)
+                self.assertEqual(loaded["config"].get("norm_type"), mutation.get("norm_type"))
+                fake_args = SimpleNamespace(
+                    checkpoint=str(path), sequence_batching=False, cuda_graphs=False,
+                    kernel="torch", compile=False, compile_mode="default")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ValueError, "not explicitly RMSNorm"):
+                        _load_for_inference(fake_args, torch.device("cpu"))
+                for key, value in model.state_dict().items():
+                    torch.testing.assert_close(value, before[key], rtol=0, atol=0)
 
 
 if __name__ == "__main__":

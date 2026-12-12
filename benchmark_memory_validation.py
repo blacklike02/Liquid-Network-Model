@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 from pathlib import Path
 import statistics
 import time
@@ -201,6 +202,10 @@ def main():
         parser.error('Triton requires CUDA')
     device = torch.device(args.device)
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     tasks = make_evaluation(device, args.eval_examples, args.delays)
@@ -219,9 +224,12 @@ def main():
             row = {'arm': name, 'seed': seed, 'parameters': sum(p.numel() for p in model.parameters())}
             row.update(train(model, seed, device, args))
             row['evaluation'] = evaluate(model, tasks)
+            for key in ('seconds', 'median_step_ms', 'last_train_nll', 'last_grad_norm'):
+                if not math.isfinite(row[key]):
+                    raise RuntimeError(f'nonfinite metric {key}={row[key]}')
             results['arms'].append(row)
-            args.output.write_text(json.dumps(results, indent=2), encoding='utf-8')
-            print(json.dumps(row), flush=True)
+            args.output.write_text(json.dumps(results, indent=2, allow_nan=False), encoding='utf-8')
+            print(json.dumps(row, allow_nan=False), flush=True)
             model.to('cpu')
 
 

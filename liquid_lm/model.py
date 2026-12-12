@@ -79,14 +79,23 @@ def validate_generation_options(
     """Fail early on invalid generation settings instead of silently ignoring them."""
     if max_new_tokens < 0:
         raise ValueError("max_new_tokens must be >= 0")
-    if not math.isfinite(float(temperature)) or temperature <= 0:
-        raise ValueError("temperature must be finite and > 0")
+    if not math.isfinite(float(temperature)) or temperature < 0:
+        raise ValueError(
+            "temperature must be finite and >= 0 "
+            "(temperature == 0 selects greedy argmax decoding)"
+        )
     if top_k < 0:
         raise ValueError("top_k must be >= 0")
-    if not math.isfinite(float(top_p)) or not 0.0 <= top_p <= 1.0:
-        raise ValueError("top_p must be finite and between 0 and 1")
-    if not math.isfinite(float(repetition_penalty)) or repetition_penalty <= 0:
-        raise ValueError("repetition_penalty must be finite and > 0")
+    if not math.isfinite(float(top_p)) or not 0.0 < top_p <= 1.0:
+        raise ValueError(
+            "top_p must be finite and > 0 and <= 1 "
+            "(top_p == 0 would leave an empty candidate set)"
+        )
+    if not math.isfinite(float(repetition_penalty)) or repetition_penalty < 1.0:
+        raise ValueError(
+            "repetition_penalty must be finite and >= 1 "
+            "(values < 1 would boost repeated tokens; use 1.0 to disable)"
+        )
     if repetition_window < 0:
         raise ValueError("repetition_window must be >= 0")
 
@@ -428,7 +437,7 @@ class LiquidLanguageModel(nn.Module):
 
     def initial_hidden(self, batch_size: int, device: torch.device) -> list[torch.Tensor]:
         hidden = [
-            self.h0[i].unsqueeze(0).expand(batch_size, -1).contiguous()
+            self.h0[i].to(device=device).unsqueeze(0).expand(batch_size, -1).contiguous()
             for _ in range(self.recurrent_passes) for i in range(self.num_layers)
         ]
         if self.recurrent_passes > 1:
@@ -563,16 +572,59 @@ class LiquidLanguageModel(nn.Module):
         fused: list | None = None,
         last_token_only: bool = False,
     ):
+        if tokens.dim() != 2:
+            raise ValueError(
+                f"tokens must be 2D (batch, seq_len), got shape {tuple(tokens.shape)}"
+            )
         batch_size, seq_len = tokens.shape
+        if seq_len < 1:
+            raise ValueError(f"seq_len must be >= 1, got {seq_len}")
         conv_buf = None
         if hidden is None:
             hidden = self.initial_hidden(batch_size, tokens.device)
         else:
+            if isinstance(hidden, torch.Tensor):
+                raise ValueError(
+                    "hidden must be a list of state tensors, not a single tensor"
+                )
             hidden = list(hidden)
             state_count = self.recurrent_state_count + int(self.innovation_memory is not None)
-            if len(hidden) > state_count:
+            if len(hidden) not in (state_count, state_count + 1):
+                raise ValueError(
+                    f"hidden must contain {state_count} recurrent state(s)"
+                    + (
+                        " plus an optional trailing conv buffer"
+                        f" ({state_count + 1} entries total)"
+                        if self.local_conv_layer is not None else ""
+                    )
+                    + f", got {len(hidden)}"
+                )
+            if len(hidden) == state_count + 1:
                 conv_buf = hidden[state_count]
                 hidden = hidden[:state_count]
+                if self.local_conv_layer is None:
+                    raise ValueError(
+                        "trailing conv buffer supplied but local_conv is disabled "
+                        "for this model"
+                    )
+                expected_conv = (batch_size, self._conv_left_pad, self.embedding_dim)
+                if tuple(conv_buf.shape) != expected_conv:
+                    raise ValueError(
+                        f"conv buffer must have shape {expected_conv}, "
+                        f"got {tuple(conv_buf.shape)}"
+                    )
+            for idx, state in enumerate(hidden):
+                expected = (
+                    (batch_size, self.hidden_size)
+                    if idx < self.recurrent_state_count
+                    else (batch_size, self.innovation_memory_dim ** 2)
+                )
+                if tuple(state.shape) != expected:
+                    raise ValueError(
+                        f"hidden[{idx}] must have shape {expected} "
+                        f"(batch size must match tokens batch size {batch_size}), "
+                        f"got {tuple(state.shape)}"
+                    )
         new_conv_buf = None
 
         x = self.emb_dropout(self.embedding(tokens))
@@ -679,6 +731,8 @@ class LiquidLanguageModel(nn.Module):
 
     @staticmethod
     def _apply_repetition_penalty(logits, recent_tokens, penalty):
+        # Recent tokens: positive logits are divided by penalty, negative ones
+        # multiplied, so repeats become less likely. penalty == 1.0 disables.
         if penalty <= 1.0 or not recent_tokens:
             return logits
         logits = logits.clone()
@@ -693,6 +747,9 @@ class LiquidLanguageModel(nn.Module):
 
     @staticmethod
     def _top_k_top_p_filter(logits, top_k=0, top_p=1.0):
+        # Excluded tokens get -inf. top_k == 0 / top_p == 1.0 disable a filter;
+        # top_p keeps the smallest top set whose cumulative probability exceeds
+        # top_p (the single most likely token is always kept).
         logits = logits.clone()
         if top_k > 0:
             k = min(top_k, logits.size(-1))
@@ -763,6 +820,9 @@ class LiquidLanguageModel(nn.Module):
 
         generated_ids = list(prompt_ids)
         recent_tokens = _trim_recent_tokens(generated_ids, repetition_window)
+        # temperature == 0 is greedy decoding: argmax, no sampling. Sampling
+        # stays eager (outside CUDA graphs) in both paths.
+        greedy = float(temperature) == 0.0
         temperature = max(float(temperature), 1e-4)
         runner = None
         graph_attempted = False
@@ -771,10 +831,13 @@ class LiquidLanguageModel(nn.Module):
             logits = self._apply_repetition_penalty(
                 next_logits, recent_tokens, repetition_penalty
             )
-            logits = logits / temperature
-            logits = self._top_k_top_p_filter(logits, top_k=top_k, top_p=top_p)
-            probs = F.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
+            if greedy:
+                next_token = torch.argmax(logits, dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+                logits = self._top_k_top_p_filter(logits, top_k=top_k, top_p=top_p)
+                probs = F.softmax(logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
             token_id = int(next_token.item())
             if token_id in stop_ids:
                 break
@@ -901,7 +964,11 @@ def load_model_state_compat(model, state):
         raise RuntimeError(f"Неожиданные ключи в checkpoint: {unexpected}")
     allowed_missing = {f"h0.{i}" for i in range(model.num_layers)}
     if model.multi_tau:
-        allowed_missing.add("tau_mix")
+        # Real keys are cells.{i}.tau_mix (one per layer); a bare "tau_mix"
+        # would never match and every such checkpoint would be rejected.
+        allowed_missing.update(
+            f"cells.{i}.tau_mix" for i in range(model.num_layers)
+        )
     if model.local_conv_layer is not None:
         allowed_missing.add("local_conv_layer.weight")
         allowed_missing.add("local_conv_layer.bias")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import statistics
 import time
@@ -17,6 +18,8 @@ import torch
 from torch.nn import functional as F
 
 from liquid_lm.model import LiquidLanguageModel
+
+from benchmark_compute import sync as synchronize
 
 
 def recall_batch(generator, batch_size, delay, pairs=4):
@@ -33,11 +36,6 @@ def recall_batch(generator, batch_size, delay, pairs=4):
     query = torch.cat((torch.full((batch_size, 1), 2), keys.gather(1, selected)), dim=1)
     tokens = torch.cat((triplets, noise, query), dim=1)
     return tokens, values.gather(1, selected).squeeze(1)
-
-
-def synchronize(device):
-    if device.type == 'cuda':
-        torch.cuda.synchronize(device)
 
 
 def evaluate(model, batches):
@@ -72,6 +70,10 @@ def main():
         parser.error('Triton requires CUDA')
     device = torch.device(args.device)
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     results = {'config': {**vars(args), 'output': str(args.output)}, 'torch': str(torch.__version__),
@@ -79,8 +81,8 @@ def main():
                'task': '4 key/value pairs; random values; held-out random examples; final-query CE only',
                'value_chance_accuracy': 0.125, 'arms': []}
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    save = lambda: args.output.write_text(json.dumps(results, indent=2), encoding='utf-8')
-    for seed in args.seeds:
+    save = lambda: args.output.write_text(json.dumps(results, indent=2, allow_nan=False), encoding='utf-8')
+    for seed_index, seed in enumerate(args.seeds):
         common = dict(vocab_size=27, embedding_dim=args.hidden_size, hidden_size=args.hidden_size,
                       num_layers=1, dropout=0., zoneout=0., local_conv=False,
                       tie_weights=False, residual=True)
@@ -97,6 +99,9 @@ def main():
         torch.manual_seed(seed)
         control = LiquidLanguageModel(**common, ffn_mult=inner / args.hidden_size)
         arms = [('baseline', baseline), ('parameter_control', control), ('innovation', experimental)]
+        # Rotate arm order per seed (like benchmark_memory_validation.py) so
+        # clock/order bias is not confounded with the arm.
+        arms = arms[seed_index % len(arms):] + arms[:seed_index % len(arms)]
         validation = {}
         for delay in sorted({args.delay, 32, 64}):
             generator = torch.Generator().manual_seed(90000 + delay)
@@ -149,8 +154,11 @@ def main():
                    'validation': {str(delay): evaluate(model, batches) for delay, batches in validation.items()}}
             if device.type == 'cuda':
                 row['peak_allocated_mib'] = torch.cuda.max_memory_allocated(device) / 2**20
+            for key in ('seconds', 'median_step_ms', 'last_train_nll', 'last_grad_norm'):
+                if not math.isfinite(row[key]):
+                    raise RuntimeError(f'nonfinite metric {key}={row[key]}')
             results['arms'].append(row)
-            print(json.dumps(row), flush=True)
+            print(json.dumps(row, allow_nan=False), flush=True)
             save()
             # No experimental checkpoint or dataset is retained.
             model.to('cpu')

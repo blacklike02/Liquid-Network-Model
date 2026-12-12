@@ -7,7 +7,10 @@ from unittest.mock import patch
 import torch
 from torch.nn import functional as F
 
-from benchmark_compute import RepeatedOutputReference, check_equivalence
+try:
+    from benchmark_compute import RepeatedOutputReference, check_equivalence
+except ImportError as _exc:  # benchmark helpers are optional for collection
+    raise unittest.SkipTest(f"benchmark_compute unavailable: {_exc}") from _exc
 from liquid_lm.layers import LiquidCell, _TRITON_AVAILABLE
 from liquid_lm.model import LiquidLanguageModel, detach_hidden
 

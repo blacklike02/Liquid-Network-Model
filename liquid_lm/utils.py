@@ -58,6 +58,7 @@ def configure_tensor_cores(device: torch.device) -> None:
 
 
 def set_seed(seed: int) -> None:
+    seed = int(seed) & 0xFFFFFFFF
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -66,10 +67,15 @@ def set_seed(seed: int) -> None:
 
 
 def choose_device(requested: str) -> torch.device:
-    requested = requested.lower()
+    requested = str(requested).lower()
     if requested == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    device = torch.device(requested)
+    try:
+        device = torch.device(requested)
+    except (RuntimeError, TypeError) as exc:
+        raise ValueError(
+            f"invalid --device {requested!r}: expected 'auto', 'cpu', or 'cuda[:index]'"
+        ) from exc
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA was selected, but torch.cuda.is_available() == False."
@@ -87,7 +93,6 @@ def print_device_info(device: torch.device) -> None:
         print(f"[GPU] {name}")
         print(f"[GPU] VRAM: {total:.2f} GB")
         print(f"[GPU] CUDA: {torch.version.cuda}")
-        configure_tensor_cores(device)
         matmul = torch.backends.cuda.matmul
         if hasattr(matmul, "fp32_precision"):
             tf32 = matmul.fp32_precision
@@ -148,7 +153,15 @@ class TrainLogger:
                 )
                 self.backend = "none"
                 return
-            self._tb = _TBWriter(log_dir=str(Path(logdir) / run_name))
+            try:
+                self._tb = _TBWriter(log_dir=str(Path(logdir) / run_name))
+            except Exception as exc:
+                print(
+                    f"[LOG] TensorBoard logging failed to start ({exc!r}); "
+                    "logging is disabled and training continues."
+                )
+                self._tb = None
+                self.backend = "none"
         elif backend == "wandb":
             if not _WANDB_AVAILABLE:
                 print(
@@ -157,19 +170,39 @@ class TrainLogger:
                 )
                 self.backend = "none"
                 return
-            self._wandb_run = _wandb.init(project=wandb_project, name=run_name, config=config or {})
+            try:
+                self._wandb_run = _wandb.init(project=wandb_project, name=run_name, config=config or {})
+            except Exception as exc:
+                print(
+                    f"[LOG] wandb logging failed to start ({exc!r}); "
+                    "logging is disabled and training continues."
+                )
+                self._wandb_run = None
+                self.backend = "none"
 
     def log(self, metrics: dict, step: int) -> None:
         if self.backend == "none":
             return
-        if self._tb is not None:
-            for key, value in metrics.items():
-                self._tb.add_scalar(key, value, global_step=step)
-        if self._wandb_run is not None:
-            _wandb.log(metrics, step=step)
+        try:
+            if self._tb is not None:
+                for key, value in metrics.items():
+                    self._tb.add_scalar(key, value, global_step=step)
+            if self._wandb_run is not None:
+                _wandb.log(metrics, step=step)
+        except Exception as exc:
+            print(f"[LOG] metric logging failed ({exc!r}); disabling logging and continuing.")
+            self._tb = None
+            self._wandb_run = None
+            self.backend = "none"
 
     def close(self) -> None:
-        if self._tb is not None:
-            self._tb.close()
-        if self._wandb_run is not None:
-            _wandb.finish()
+        try:
+            if self._tb is not None:
+                self._tb.close()
+        except Exception:
+            pass
+        try:
+            if self._wandb_run is not None:
+                _wandb.finish()
+        except Exception:
+            pass

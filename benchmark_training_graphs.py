@@ -54,7 +54,10 @@ def main():
     if min(args.warmup, args.memory_slots, args.memory_dim, args.ffn_mult) < 0:
         parser.error("warmup, memory dimensions and ffn-mult must be nonnegative")
     torch.set_num_threads(1)
-    torch.set_num_interop_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     device = torch.device("cuda:0")
@@ -63,7 +66,7 @@ def main():
               "gpu": torch.cuda.get_device_name(device),
               "settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
               "scope": "resident changing inputs, memory reads/writes, forward/CE/backward, AMP/scaler, gradient accumulation, valid-token normalization, clipping, fused AdamW, scheduler and EMA",
-              "excludes": "data loading/transfers, evaluation and checkpoint I/O; cold capture is separate",
+              "excludes": "data loading/transfers, evaluation and checkpoint I/O; cold_ms_incl_snapshots includes first-step capture/warmup plus output/state/gradient snapshot clones",
               "cases": []}
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -140,7 +143,7 @@ def main():
             return total.detach(), captured
 
         row = {"precision": precision, "parameters": sum(p.numel() for p in native.parameters()),
-               "cold_ms": [], "pairs": []}
+               "cold_ms": [], "cold_ms_incl_snapshots": [], "pairs": []}
         result["cases"].append(row)
         snapshots = []
         try:
@@ -150,7 +153,9 @@ def main():
                 start = time.perf_counter()
                 _, recorded = step(index, 0, record=True)
                 torch.cuda.synchronize()
-                row["cold_ms"].append((time.perf_counter() - start) * 1000)
+                cold_ms = (time.perf_counter() - start) * 1000
+                row["cold_ms"].append(cold_ms)
+                row["cold_ms_incl_snapshots"].append(cold_ms)
                 snapshots.append(recorded)
             max_diff = 0.0
             for a, b in zip(*snapshots):

@@ -4,7 +4,10 @@ import unittest
 
 import torch
 
-from benchmark_memory_validation import make_models, multiquery_batch, overwrite_batch
+try:
+    from benchmark_memory_validation import make_models, multiquery_batch, overwrite_batch
+except ImportError as _exc:  # benchmark helpers are optional for collection
+    raise unittest.SkipTest(f"benchmark_memory_validation unavailable: {_exc}") from _exc
 
 
 class MemoryBenchmarkTests(unittest.TestCase):

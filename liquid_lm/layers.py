@@ -28,7 +28,18 @@ class LockedDropout(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.training or self.p == 0.0:
             return x
-        mask = x.new_empty(x.size(0), 1, x.size(2)).bernoulli_(1.0 - self.p)
+        if x.dim() == 0:
+            raise ValueError(
+                "LockedDropout requires at least 1D input "
+                "(2D (batch, features) or 3D (batch, time, features))"
+            )
+        if x.dim() == 1:
+            mask_shape = (x.size(0),)
+        else:
+            # Lock the mask over every middle (time) dimension: (B, 1, ..., 1, C).
+            # For 2D input this is (B, C), i.e. ordinary per-element dropout.
+            mask_shape = (x.size(0),) + (1,) * (x.dim() - 2) + (x.size(-1),)
+        mask = x.new_empty(mask_shape).bernoulli_(1.0 - self.p)
         return x * mask / (1.0 - self.p)
 
 
@@ -49,14 +60,12 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Prefer the native operation; keep FP32 statistics for AMP.
+        # Native operation with FP32 statistics for AMP; skip no-op casts.
         compute_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
-        xf, weight = x.to(compute_dtype), self.weight.to(compute_dtype)
-        if hasattr(F, "rms_norm"):
-            out = F.rms_norm(xf, (self.weight.numel(),), weight, self.eps)
-        else:  # PyTorch 2.0-2.3 compatibility.
-            out = xf * (xf.square().mean(-1, keepdim=True) + self.eps).rsqrt() * weight
-        return out.to(x.dtype)
+        xf = x if x.dtype == compute_dtype else x.to(compute_dtype)
+        weight = self.weight if self.weight.dtype == compute_dtype else self.weight.to(compute_dtype)
+        out = F.rms_norm(xf, (self.weight.numel(),), weight, self.eps)
+        return out if out.dtype == x.dtype else out.to(x.dtype)
 
 
 def make_norm(kind: str, dim: int) -> nn.Module:
@@ -377,7 +386,7 @@ class _LTCTailAutograd(torch.autograd.Function):
         block = 1024
         grid_size = triton.cdiv(n_elements, block)
         grad_mix_parts = (
-            torch.empty((grid_size, 3), device=h.device, dtype=torch.float32)
+            torch.empty((grid_size, 3), device=h.device, dtype=mix_w.dtype)
             if ctx.multi_tau else grad_h
         )
         _ltc_tail_backward_kernel[(grid_size,)](
@@ -764,13 +773,19 @@ class CompactChunkMemory(nn.Module):
         summaries = torch.tanh(self.summarize(raw))
         query = self.query_proj(h0).unsqueeze(1)
         keys = self.key_proj(summaries)
-        scores = (query.float() * keys.float()).sum(-1) * self._scale
+        # Mirror RMSNorm/InnovationMemory: FP64 stays FP64, everything else FP32.
+        compute_dtype = (
+            torch.float64
+            if query.dtype == torch.float64 or keys.dtype == torch.float64
+            else torch.float32
+        )
+        scores = (query.to(compute_dtype) * keys.to(compute_dtype)).sum(-1) * self._scale
         # A finite sentinel keeps an all-empty row well defined. Re-normalizing
         # after masking yields zero weights when no slot has been written.
         weights = scores.masked_fill(~valid, torch.finfo(scores.dtype).min).softmax(-1)
         weights = weights * valid
         weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
-        retrieved = (weights.unsqueeze(-1) * summaries.float()).sum(1).to(h0.dtype)
+        retrieved = (weights.unsqueeze(-1).to(compute_dtype) * summaries.to(compute_dtype)).sum(1).to(h0.dtype)
         gate = torch.sigmoid(self.read_gate(torch.cat((h0, retrieved), -1)))
         return h0 + self.value_proj(gate * retrieved)
 

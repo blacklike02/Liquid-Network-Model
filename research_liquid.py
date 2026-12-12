@@ -140,8 +140,11 @@ def average_checkpoints(paths, source, source_hash):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, default=Path("runs/shakespeare_2m5/best.pt"))
-    parser.add_argument("--data", type=Path, default=Path("data_shakespeare"))
+    parser.add_argument("--checkpoint", type=Path, required=True,
+                        help="supported RMSNorm checkpoint (no ChunkMemory); the historical "
+                             "LayerNorm Shakespeare default was removed -- see CONTRIBUTING.md")
+    parser.add_argument("--data", type=Path, required=True,
+                        help="plain-text corpus matching the checkpoint fingerprint")
     parser.add_argument("--output", type=Path, default=Path("runs/liquid_research"))
     parser.add_argument("--steps", type=int, default=0, help="0: diagnostics only")
     parser.add_argument("--seeds", type=int, nargs="+", default=[2026, 2027])
@@ -174,8 +177,16 @@ def main():
         parser.error("this GPU experiment requires CUDA")
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     device = torch.device("cuda")
     configure_tensor_cores(device)
+    # Pin TF32 off for comparability with sibling benchmarks (configure_tensor_cores
+    # enables it); the pinned values are recorded in the result JSON below.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     source_hash = sha256(args.checkpoint)
     source = load_checkpoint_raw(args.checkpoint, "cpu")
     tokenizer = tokenizer_from_checkpoint(source)
@@ -210,7 +221,11 @@ def main():
         "source_checkpoint": str(args.checkpoint), "source_sha256": source_hash,
         "corpus_sha256": corpus_hash, "parameters": sum(p.numel() for p in model.parameters()),
         "device": torch.cuda.get_device_name(), "torch": torch.__version__,
-        "cuda": torch.version.cuda, "config": vars(args).copy(),
+        "cuda": torch.version.cuda,
+        "tf32_matmul": torch.backends.cuda.matmul.allow_tf32,
+        "tf32_cudnn": torch.backends.cudnn.allow_tf32,
+        "tf32_note": "pinned off after configure_tensor_cores for comparability with sibling benchmarks",
+        "config": vars(args).copy(),
         "baseline": validate(model, data, split), "arms": [],
         "evaluation": {"seed": 1234, "batches": 8, "tokens_per_protocol": 65536},
         "method": "same long windows; short chunks reset state; new AdamW in both arms; final EMA only",
@@ -254,15 +269,15 @@ def main():
         if not result["inputs_unchanged"] or not result["source_unchanged"]:
             raise RuntimeError("an input checkpoint changed")
         (args.output / "averaged_results.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps(result), flush=True)
+            json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        print(json.dumps(result, allow_nan=False), flush=True)
         return
-    print(json.dumps({k: v for k, v in result.items() if k not in ("config", "arms")}), flush=True)
+    print(json.dumps({k: v for k, v in result.items() if k not in ("config", "arms")}, allow_nan=False), flush=True)
     del model
     output_path = args.output / ("results.json" if args.steps else "diagnostics.json")
 
     def persist():
-        output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
     persist()
     for seed in args.seeds if args.steps else []:
@@ -331,7 +346,7 @@ def main():
                 "weights_finite": True, "optimizer_steps_min_max": [min(steps), max(steps)],
             }
             result["arms"].append(arm)
-            print(json.dumps(arm), flush=True)
+            print(json.dumps(arm, allow_nan=False), flush=True)
             persist()
             del reloaded, optimizer, ema, model, logits, loss, losses
             torch.cuda.empty_cache()

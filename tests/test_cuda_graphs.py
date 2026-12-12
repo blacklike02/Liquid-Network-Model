@@ -14,7 +14,7 @@ import torch
 from liquid_lm.cli import build_parser, main
 from liquid_lm.cuda_graphs import CudaGraphDecode, cuda_precision_settings
 from liquid_lm.layers import _TRITON_AVAILABLE, chunk_memory_read, chunk_memory_reset, chunk_memory_write
-from liquid_lm.model import LiquidLanguageModel
+from liquid_lm.model import ARCH_KEYS, LiquidLanguageModel
 from liquid_lm.tokenizer import CharTokenizer
 
 
@@ -102,6 +102,42 @@ class CudaGraphCpuTests(unittest.TestCase):
                     main()
                 self.assertEqual(raised.exception.code, 2)
                 train.assert_not_called()
+
+    def test_cuda_graphs_is_runtime_only_not_architecture(self):
+        self.assertNotIn("cuda_graphs", ARCH_KEYS)
+        model = make()
+        def arch_snapshot():
+            return {key: getattr(model, "dropout_rate" if key == "dropout" else key, None)
+                    for key in ARCH_KEYS}
+        before = arch_snapshot()
+        model.set_cuda_graphs(True)
+        self.assertEqual(arch_snapshot(), before)
+        self.assertTrue(model.cuda_graph_stats()["enabled"])
+        model.set_cuda_graphs(False)
+        self.assertEqual(arch_snapshot(), before)
+        self.assertFalse(model.cuda_graph_stats()["enabled"])
+        model.set_cuda_graphs(True)
+        self.assertEqual(arch_snapshot(), before)
+
+    def test_inference_replay_failure_propagates_through_generate(self):
+        # Mirror of the training-graph mock-entry test: a replay raising
+        # RuntimeError must propagate, not be swallowed as a capture
+        # fallback. generate() only catches CudaGraphUnavailable around
+        # runner.step, so a plain RuntimeError surfaces to the caller.
+        # On CPU the runner is faked; the GPU class below exercises the
+        # real CudaGraphDecode entry mock.
+        model = make()
+        model.set_cuda_graphs(True)
+
+        class FakeRunner:
+            capture_count = 0
+
+            def step(self, token, read_memory=False, write_memory=False):
+                raise RuntimeError("replay failed")
+
+        with patch.object(model, "_get_cuda_graph_runner", return_value=FakeRunner()):
+            with self.assertRaisesRegex(RuntimeError, "replay failed"):
+                generate(model, max_new_tokens=5)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -264,6 +300,32 @@ class CudaGraphGpuTests(unittest.TestCase):
             self.assertIsNone(parameter())
         finally:
             if enabled: gc.enable()
+
+    def test_replay_failure_propagates_from_runner_and_generate(self):
+        # Mirror of test_training_graphs mock-entry test: replace a cached
+        # graph entry with a mock whose replay raises; both runner.step
+        # and model.generate must propagate the RuntimeError.
+        from unittest.mock import Mock
+        model = make().cuda()
+        model.set_cuda_graphs(True)
+        generate(model)
+        runner = model._cuda_graph_runner
+        self.assertIsNotNone(runner)
+        key = next(iter(runner.graphs))
+        graph, output, rng = runner.graphs[key]
+        bad_graph = Mock()
+        bad_graph.replay = Mock(side_effect=RuntimeError("replay failed"))
+        runner.graphs[key] = (bad_graph, output, rng)
+        token = torch.tensor([[1]], device="cuda")
+        with self.assertRaisesRegex(RuntimeError, "replay failed"):
+            runner.step(token, read_memory=key[0], write_memory=key[1])
+        # generate() may hit any boundary variant first; poison all entries.
+        for entry_key, (_, entry_output, entry_rng) in list(runner.graphs.items()):
+            bad = Mock()
+            bad.replay = Mock(side_effect=RuntimeError("replay failed"))
+            runner.graphs[entry_key] = (bad, entry_output, entry_rng)
+        with self.assertRaisesRegex(RuntimeError, "replay failed"):
+            generate(model)
 
 
 if __name__ == "__main__": unittest.main()

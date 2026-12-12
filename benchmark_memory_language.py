@@ -85,6 +85,10 @@ def main():
         parser.error('corpus splits are too short')
     device = torch.device(args.device)
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     results = {'config': {**vars(args), 'data': str(args.data), 'output': str(args.output)},
@@ -103,13 +107,18 @@ def main():
         shared = {k: v.clone() for k, v in baseline.state_dict().items()}
         torch.manual_seed(seed)
         memory = LiquidLanguageModel(**common, innovation_memory_dim=16)
+        # Derive the parameter-control width from the added parameter count
+        # (like benchmark_innovation.py) instead of a hardcoded ffn_mult.
+        added = sum(p.numel() for p in memory.parameters()) - sum(p.numel() for p in baseline.parameters())
+        hidden = common['hidden_size']
+        inner = max(8, round((added - 2 * hidden) / (3 * hidden) / 8) * 8)
         torch.manual_seed(seed)
-        control = LiquidLanguageModel(**common, ffn_mult=0.375)
+        control = LiquidLanguageModel(**common, ffn_mult=inner / hidden)
         control_state = control.state_dict()
         control_state.update(shared)
         control.load_state_dict(control_state)
         delta = LiquidLanguageModel(**common, innovation_memory_dim=16)
-        delta.innovation_memory = DeltaControl(64, 16)
+        delta.innovation_memory = DeltaControl(hidden, memory.innovation_memory_dim)
         delta.load_state_dict(memory.state_dict())
         models = {'baseline': baseline, 'parameter_control': control, 'innovation': memory, 'delta_control': delta}
         generator = torch.Generator().manual_seed(20000 + seed)
@@ -119,6 +128,13 @@ def main():
             print(f'{name} seed={seed}', flush=True)
             model = models[name].to(device).train()
             optimizer = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.01)
+            # Warm up with backward but no optimizer update (untimed), like the
+            # sibling recall benchmarks, so first-step compile/dispatch is excluded.
+            for _ in range(3):
+                wx, wy = batches[0]
+                wlogits, _ = model(wx)
+                F.cross_entropy(wlogits.float().flatten(0, 1), wy.flatten()).backward()
+                optimizer.zero_grad(set_to_none=True)
             synchronize(device)
             start = time.perf_counter()
             for step, (x, y) in enumerate(batches, 1):
@@ -139,9 +155,12 @@ def main():
                    'seconds': seconds, 'last_train_nll': loss.item(),
                    'validation': evaluate(model, splits['validation'], args.seq_len, device),
                    'test': evaluate(model, splits['test'], args.seq_len, device)}
+            for key in ('seconds', 'last_train_nll'):
+                if not math.isfinite(row[key]):
+                    raise RuntimeError(f'nonfinite metric {key}={row[key]}')
             results['arms'].append(row)
-            args.output.write_text(json.dumps(results, indent=2), encoding='utf-8')
-            print(json.dumps(row), flush=True)
+            args.output.write_text(json.dumps(results, indent=2, allow_nan=False), encoding='utf-8')
+            print(json.dumps(row, allow_nan=False), flush=True)
             model.to('cpu')
 
 

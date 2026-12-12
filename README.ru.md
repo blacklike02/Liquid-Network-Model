@@ -107,7 +107,7 @@ Time-Constant и Closed-form Continuous-time) на PyTorch. Код органи�
 **Обязательно**
 
 - Python **3.9+**
-- `torch` (рекомендуется 2.x; для `torch.compile` нужен 2.0+)
+- `torch` **2.4+** (нужны нативный `F.rms_norm` и текущий autocast API)
 - `numpy`
 
 **Необязательно**

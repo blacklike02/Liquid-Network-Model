@@ -21,7 +21,6 @@ import statistics
 import sys
 import time
 import traceback
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,6 +29,8 @@ import torch.nn.functional as F
 
 from liquid_lm.model import LiquidLanguageModel
 from liquid_lm.tokenizer import CharTokenizer
+
+from benchmark_compute import autocast, sync as synchronize
 
 
 WORKLOADS = {
@@ -104,17 +105,6 @@ def model_config(workload: dict) -> dict:
         "gate_mode": "ltc", "ode_solver": "euler", "wiring": "dense",
         "memory_slots": 0, "ffn_mult": 0.0, "norm_type": "rms",
     }
-
-
-def synchronize(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-
-
-def autocast(device: torch.device, precision: str):
-    if precision == "fp32":
-        return nullcontext()
-    return torch.autocast(device_type=device.type, dtype=DTYPES[precision])
 
 
 def measure(fn, device: torch.device, repeats: int, warmup: int) -> tuple[dict, object]:
@@ -255,6 +245,12 @@ def run_case(case: dict, args) -> None:
             raise RuntimeError("CUDA is unavailable in this Python/PyTorch environment")
         if case["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
             raise RuntimeError("This CUDA device does not support BF16 autocast")
+    if device.type == "cpu" and case["precision"] != "fp32":
+        # CPU bf16/fp16 autocast is emulation, not native CPU AMP speed; warn
+        # so such timings are not compared against CUDA AMP as equivalent.
+        print(f"[WARN] CPU AMP emulation path: case={case['name']} precision={case['precision']} "
+              "uses autocast emulation on CPU; timings are not comparable to CUDA AMP", flush=True)
+        case["cpu_amp_emulation"] = True
     torch.manual_seed(args.seed)
     # Initialization on CPU makes starting weights identical across device cases.
     model = LiquidLanguageModel(**case["model_config"]).to(device)
@@ -360,7 +356,10 @@ def write_report(path: Path, result: dict) -> None:
 def main() -> int:
     args = parse_args()
     torch.set_num_threads(args.threads)
-    torch.set_num_interop_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False

@@ -18,11 +18,14 @@ torch_compile_debug/
 # Training: checkpoints, logs and data
 *.pt
 *.pth
+*.safetensors
+*.ckpt
 runs/
 wandb/
 data/
 data_shakespeare/
 tokenizer*.json
+*.log
 
 # CLI outputs written to the working directory
 /generated.txt
@@ -36,6 +39,13 @@ tokenizer*.json
 
 # Local research reports and measurements
 /docs/
+
+# Local tool-generated modernization runtime state
+.github/modernize/
+
+# Secrets
+.env
+.env.*
 
 # Editors / OS
 .idea/

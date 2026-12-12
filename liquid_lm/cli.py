@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 import time
 from pathlib import Path
 
@@ -15,11 +16,10 @@ from .model import (
     load_checkpoint_raw,
     print_checkpoint_info,
     set_trust_checkpoints,
-    validate_generation_options,
 )
 from .tokenizer import _HAS_TOKENIZERS
 from .training import run_training
-from .utils import choose_device, print_device_info, set_seed
+from .utils import choose_device, configure_tensor_cores, print_device_info, set_seed
 
 
 # ---------------------------------------------------------------------------
@@ -41,7 +41,8 @@ def build_parser():
                         help="A single response in dialogue format (implies --generate-only).")
     parser.add_argument("--chat-repl", action="store_true",
                         help="Interactive chat (implies --generate-only).")
-    parser.add_argument("--chat-history-chars", type=int, default=4000)
+    parser.add_argument("--chat-history-chars", type=int, default=4000,
+                        help="Maximum characters of chat history kept in the REPL (must be >= 1).")
 
     parser.add_argument("--data", type=str, default="data")
     parser.add_argument("--min-chars", type=int, default=1000)
@@ -62,6 +63,14 @@ def build_parser():
     parser.add_argument("--trust-checkpoint", action="store_true",
                         help="Allow unsafe checkpoint loading (weights_only=False), "
                              "if safe loading fails. Only for your own files.")
+    parser.add_argument("--resume-allow-corpus-change", action="store_true",
+                        help="With --resume: allow resuming when the corpus content differs "
+                             "from the checkpoint's recorded corpus hash. Off by default; "
+                             "resuming on changed data silently continues a different run.")
+    parser.add_argument("--eval-test-split", action="store_true",
+                        help="After training, also evaluate on the held-out test split and "
+                             "report it. The test split is never used for checkpoint "
+                             "selection, early stopping, or any training decision.")
 
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--steps-per-epoch", type=int, default=250)
@@ -185,7 +194,8 @@ def build_parser():
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--cuda-graphs", action=argparse.BooleanOptionalAction, default=False,
                         help="Cache complete one-token CUDA inference graphs, including chunk memory. "
-                             "For generation/chat only; sampling stays eager. Incompatible with --compile. "
+                             "For generation/chat only; sampling stays eager. Incompatible with --compile "
+                             "and with --kernel triton. Requires a CUDA device. "
                              "Unsupported captures fall back to eager decode.")
     parser.add_argument("--train-cuda-graphs", action=argparse.BooleanOptionalAction, default=False,
                         help="Experimental CUDA graphs for training model forward/backward. "
@@ -231,32 +241,93 @@ def build_parser():
     parser.add_argument("--repetition-penalty", type=float, default=1.05)
     parser.add_argument("--repetition-window", type=int, default=128)
 
-    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=1,
+                        help="Random seed in [0, 2**32-1].")
     return parser
 
 
-def validate_training_ranges(args) -> None:
-    """Validate option ranges that otherwise cause silent or unstable behavior."""
+def _fail(parser, message: str) -> None:
+    if parser is not None:
+        parser.error(message)
+    raise ValueError(message)
+
+
+def _finite_float(args, name: str, parser=None) -> float:
+    value = getattr(args, name, None)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        _fail(parser, f"--{name.replace('_', '-')} must be a finite number")
+    if not math.isfinite(value):
+        _fail(parser, f"--{name.replace('_', '-')} must be finite")
+    return value
+
+
+def validate_training_ranges(args, parser=None) -> None:
+    """Validate option ranges that otherwise cause silent or unstable behavior.
+
+    With a parser, invalid user input exits via parser.error (code 2);
+    without one (direct/programmatic calls) it raises ValueError.
+    """
     if getattr(args, "recurrent_passes", 1) < 1:
-        raise ValueError("--recurrent-passes must be >= 1")
+        _fail(parser, "--recurrent-passes must be >= 1")
     if not math.isfinite(args.kd_alpha) or not 0.0 <= args.kd_alpha <= 1.0:
-        raise ValueError("--kd-alpha must be between 0 and 1")
+        _fail(parser, "--kd-alpha must be between 0 and 1")
     if not math.isfinite(args.kd_temperature) or args.kd_temperature <= 0.0:
-        raise ValueError("--kd-temperature must be finite and > 0")
+        _fail(parser, "--kd-temperature must be finite and > 0")
     if not math.isfinite(args.dialogue_anchor_ratio) or not 0.0 <= args.dialogue_anchor_ratio <= 1.0:
-        raise ValueError("--dialogue-anchor-ratio must be between 0 and 1")
+        _fail(parser, "--dialogue-anchor-ratio must be between 0 and 1")
     if not math.isfinite(args.min_lr_ratio) or not 0.0 <= args.min_lr_ratio <= 1.0:
-        raise ValueError("--min-lr-ratio must be between 0 and 1")
+        _fail(parser, "--min-lr-ratio must be between 0 and 1")
     if getattr(args, "memory_dim", 0) < 0:
-        raise ValueError("--memory-dim must be >= 0")
+        _fail(parser, "--memory-dim must be >= 0")
     if args.memory_slots < 0:
-        raise ValueError("--memory-slots must be >= 0")
+        _fail(parser, "--memory-slots must be >= 0")
     if getattr(args, "innovation_memory_dim", 0) < 0:
-        raise ValueError("--innovation-memory-dim must be >= 0")
+        _fail(parser, "--innovation-memory-dim must be >= 0")
     if args.grad_clip < 0.0:
-        raise ValueError("--grad-clip must be >= 0")
+        _fail(parser, "--grad-clip must be >= 0")
     if args.optimizer == "muon" and args.muon_ns_steps < 1:
-        raise ValueError("--muon-ns-steps must be >= 1 when --optimizer muon")
+        _fail(parser, "--muon-ns-steps must be >= 1 when --optimizer muon")
+    if hasattr(args, "lr"):
+        lr = _finite_float(args, "lr", parser)
+        if lr <= 0.0:
+            _fail(parser, "--lr must be finite and > 0")
+    if hasattr(args, "weight_decay"):
+        weight_decay = _finite_float(args, "weight_decay", parser)
+        if weight_decay < 0.0:
+            _fail(parser, "--weight-decay must be finite and >= 0")
+    if getattr(args, "save_every", 1) < 1:
+        _fail(parser, "--save-every must be >= 1")
+    if getattr(args, "patience", 0) < 0:
+        _fail(parser, "--patience must be >= 0 (0 disables early stopping)")
+    if hasattr(args, "val_split"):
+        val_split = _finite_float(args, "val_split", parser)
+        if not 0.01 <= val_split <= 0.5:
+            _fail(parser, "--val-split must be between 0.01 and 0.5")
+
+
+def validate_generation_ranges(args, parser=None) -> None:
+    """CLI sampling validation, aligned with model.validate_generation_options.
+
+    temperature == 0 is greedy decoding; top_p must be in (0, 1];
+    repetition_penalty must be >= 1 (1.0 disables it).
+    """
+    if getattr(args, "generate", 0) < 0:
+        _fail(parser, "--generate must be >= 0")
+    temperature = _finite_float(args, "temperature", parser)
+    if temperature < 0.0:
+        _fail(parser, "--temperature must be finite and >= 0 (0 = greedy decoding)")
+    if getattr(args, "top_k", 0) < 0:
+        _fail(parser, "--top-k must be >= 0")
+    top_p = _finite_float(args, "top_p", parser)
+    if not 0.0 < top_p <= 1.0:
+        _fail(parser, "--top-p must be finite and in (0, 1]")
+    repetition_penalty = _finite_float(args, "repetition_penalty", parser)
+    if repetition_penalty < 1.0:
+        _fail(parser, "--repetition-penalty must be finite and >= 1 (1.0 disables it)")
+    if getattr(args, "repetition_window", 0) < 0:
+        _fail(parser, "--repetition-window must be >= 0")
 
 
 # ---------------------------------------------------------------------------
@@ -264,19 +335,20 @@ def validate_training_ranges(args) -> None:
 # ---------------------------------------------------------------------------
 
 
-def selftest_triton_tail(device) -> None:
+def selftest_triton_tail(device) -> int:
     """Compares the triton tail of the ltc substep with the regular torch path on
     random data (single-tau and multi-tau, including uneven bank weights and
     "hard" inputs for softplus) and measures timing. Run manually:
         python liquid_text_model.py --selftest-triton
     Requires CUDA and the triton package; otherwise honestly reports that
-    there is nothing to check."""
+    there is nothing to check. Returns 0 only when the Triton path was
+    actually activated and matched the torch path."""
     if not _TRITON_AVAILABLE:
         print("[SELFTEST] the triton package is not installed — nothing to check.")
-        return
+        return 1
     if device.type != "cuda":
         print("[SELFTEST] A CUDA GPU is required — nothing to check.")
-        return
+        return 1
     torch.manual_seed(0)
     B, H, IN = 32, 384, 384
     all_ok = True
@@ -294,7 +366,7 @@ def selftest_triton_tail(device) -> None:
             cell.kernel = "triton"
             if not cell._use_triton_tail(h):
                 print("[SELFTEST] The triton path was not activated — check the conditions.")
-                return
+                return 1
             got, _, _ = cell._ltc_step(h, xp, tx, 1.0, fw, fb)
             diff = (ref - got).abs().max().item()
             ok = diff < 1e-4
@@ -319,13 +391,12 @@ def selftest_triton_tail(device) -> None:
             f"triton={t_triton:.3f} ms/step"
         )
     print("[SELFTEST] RESULT:", "all checks passed" if all_ok else "DIFFERENCES FOUND — do not use --kernel triton")
-    if not all_ok:
-        raise SystemExit(2)
+    return 0 if all_ok else 2
 
 
-def validate_eval_batches(eval_batches: int) -> None:
+def validate_eval_batches(eval_batches: int, parser=None) -> None:
     if eval_batches < 1:
-        raise ValueError("--eval-batches must be >= 1")
+        _fail(parser, "--eval-batches must be >= 1")
 
 
 # ---------------------------------------------------------------------------
@@ -333,9 +404,22 @@ def validate_eval_batches(eval_batches: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _configure_console_encoding() -> None:
+    for stream in (sys.stdout, sys.stdin):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main():
+    _configure_console_encoding()
     parser = build_parser()
     args = parser.parse_args()
+    if args.chat_history_chars < 1:
+        parser.error("--chat-history-chars must be >= 1")
+    if not 0 <= args.seed <= 0xFFFFFFFF:
+        parser.error("--seed must be in [0, 4294967295] (2**32 - 1)")
     if args.cuda_graphs and args.compile:
         parser.error("--cuda-graphs and --compile are separate inference backends; choose one")
     if args.cuda_graphs and not (args.generate_only or args.chat or args.chat_repl):
@@ -347,64 +431,74 @@ def main():
     set_trust_checkpoints(args.trust_checkpoint)
 
     set_seed(args.seed)
-    device = choose_device(args.device)
+    try:
+        device = choose_device(args.device)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.cuda_graphs and device.type != "cuda":
+        parser.error("--cuda-graphs requires a CUDA device (got --device cpu)")
     if args.train_cuda_graphs and device.type != "cuda":
         parser.error("--train-cuda-graphs requires CUDA")
+    configure_tensor_cores(device)
     print_device_info(device)
 
     if args.selftest_triton:
-        selftest_triton_tail(device)
-        return
+        raise SystemExit(selftest_triton_tail(device))
 
     if args.info:
         checkpoint = load_checkpoint_raw(Path(args.checkpoint), torch.device("cpu"))
         print_checkpoint_info(checkpoint)
+        config = checkpoint.get("config", {}) if isinstance(checkpoint, dict) else {}
+        norm_type = config.get("norm_type") if isinstance(config, dict) else None
+        if norm_type != "rms":
+            print(
+                "[CHECKPOINT] WARNING: this checkpoint does not record RMSNorm "
+                f"(norm_type={norm_type!r}); it is a retired LayerNorm-era artifact "
+                "and cannot be resumed or used for generation with the current code."
+            )
         return
 
     # Training also generates previews: reject bad sampling options before
     # spending an epoch training or loading an inference checkpoint.
-    validate_generation_options(
-        args.generate, args.temperature, args.top_k, args.top_p,
-        args.repetition_penalty, args.repetition_window,
-    )
+    validate_generation_ranges(args, parser)
 
     if args.generate_only or args.chat or args.chat_repl:
         run_generate_only(args, device)
         return
 
     if args.grad_accumulation < 1:
-        raise ValueError("--grad-accumulation must be >= 1")
+        parser.error("--grad-accumulation must be >= 1")
     if args.batch_size < 1:
-        raise ValueError("--batch-size must be >= 1")
+        parser.error("--batch-size must be >= 1")
     if args.seq_len < 8:
-        raise ValueError("--seq-len must be >= 8")
+        parser.error("--seq-len must be >= 8")
     if args.state_carry < 1:
-        raise ValueError("--state-carry must be >= 1")
+        parser.error("--state-carry must be >= 1")
     if args.long_epochs < 0:
-        raise ValueError("--long-epochs must be >= 0")
+        parser.error("--long-epochs must be >= 0")
     if args.long_epochs > 0 and args.long_state_carry < 1:
-        raise ValueError("--long-state-carry must be >= 1")
-    if not 0.0 < args.stage_lr_ratio <= 1.0:
-        raise ValueError("--stage-lr-ratio must be in (0, 1]")
-    if args.ffn_mult < 0:
-        raise ValueError("--ffn-mult must be >= 0")
+        parser.error("--long-state-carry must be >= 1")
+    if not math.isfinite(args.stage_lr_ratio) or not 0.0 < args.stage_lr_ratio <= 1.0:
+        parser.error("--stage-lr-ratio must be finite and in (0, 1]")
+    if not math.isfinite(args.ffn_mult) or args.ffn_mult < 0:
+        parser.error("--ffn-mult must be finite and >= 0")
     if args.kd_topk < 0:
-        raise ValueError("--kd-topk must be >= 0")
-    validate_training_ranges(args)
+        parser.error("--kd-topk must be >= 0")
+    validate_training_ranges(args, parser)
     if args.epochs < 1:
-        raise ValueError("--epochs must be >= 1")
+        parser.error("--epochs must be >= 1")
     if args.steps_per_epoch < 1:
-        raise ValueError("--steps-per-epoch must be >= 1")
-    validate_eval_batches(args.eval_batches)
-    if not 0.0 <= args.dropout < 1.0:
-        raise ValueError("--dropout must be in [0, 1)")
-    if not 0.0 <= args.zoneout < 1.0:
-        raise ValueError("--zoneout must be in [0, 1)")
+        parser.error("--steps-per-epoch must be >= 1")
+    validate_eval_batches(args.eval_batches, parser)
+    if not math.isfinite(args.dropout) or not 0.0 <= args.dropout < 1.0:
+        parser.error("--dropout must be finite and in [0, 1)")
+    if not math.isfinite(args.zoneout) or not 0.0 <= args.zoneout < 1.0:
+        parser.error("--zoneout must be finite and in [0, 1)")
     if not args.resume and args.tie_weights and args.embedding_dim != args.hidden_size:
-        raise ValueError("--tie-weights requires --embedding-dim == --hidden-size")
+        parser.error("--tie-weights requires --embedding-dim == --hidden-size")
     if args.ema_decay != 0 and not 0.8 <= args.ema_decay < 1.0:
-        raise ValueError("--ema-decay must be 0 or in [0.8, 1)")
+        parser.error("--ema-decay must be 0 or in [0.8, 1)")
     if args.tokenizer == "bpe" and _HAS_TOKENIZERS and args.vocab_size < 300:
-        raise ValueError("--vocab-size is too small for byte-level BPE (minimum 300)")
+        parser.error("--vocab-size is too small for byte-level BPE (minimum 300)")
 
     run_training(args, device)

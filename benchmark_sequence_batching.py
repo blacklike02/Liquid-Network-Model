@@ -31,6 +31,10 @@ def main():
     if min(args.pairs, args.hidden_size, args.vocab_size) < 1 or args.warmup < 0:
         parser.error("pairs/dimensions must be positive; warmup must be nonnegative")
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     device = torch.device(args.device)
@@ -99,6 +103,9 @@ def main():
                         raise RuntimeError("Nonfinite training loss")
                 pair["speedup"] = pair["before_ms"] / pair["after_ms"]
                 pairs.append(pair)
+            # Private _can_batch_sequence is acceptable here: this benchmark
+            # records the exact production sequence-batching decision per arm;
+            # there is no public equivalent. Parity above is the public check.
             row = {"case": case, "precision": precision, "parameters": sum(p.numel() for p in base.parameters()),
                    "sequence_path_selected": [m._can_batch_sequence(64) for m in models],
                    "parity": parity, "pairs": pairs,

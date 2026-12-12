@@ -267,9 +267,7 @@ class TrainingGraphGpuTests(unittest.TestCase):
 
     def test_native_cli_managed_stop_resume_and_graph_inference(self):
         root = Path(__file__).resolve().parents[1]
-        parent = root / "runs/agent_checks/training_graphs"
-        parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="cli_", dir=parent) as temporary:
+        with tempfile.TemporaryDirectory(prefix="cli_") as temporary:
             directory = Path(temporary)
             data = directory / "data"
             data.mkdir()

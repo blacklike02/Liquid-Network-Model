@@ -12,7 +12,41 @@ permissions:
 jobs:
   cpu-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # requirements.txt claims Python 3.9+, but current torch (>=2.4)
+        # wheels require >=3.9 and 3.9 is EOL / lacks wheels for recent
+        # torch; cover 3.10-3.12 which have wheels for torch>=2.4,<3.
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install test dependencies
+        # Bounded torch range; install full requirements so the BPE
+        # (tokenizers) and dataset (pandas/pyarrow/charset-normalizer)
+        # tests run instead of skipping.
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "torch>=2.4,<3"
+          python -m pip install -r requirements.txt
+      - name: Run regression tests
+        run: python -m unittest discover -s tests -v
+
+  gpu-tests:
+    # Self-hosted CUDA runner. If no runner with the `cuda` label is
+    # available this job stays queued; add a fallback label or remove
+    # the job until a runner is provisioned. continue-on-error is false
+    # so GPU failures (including unexpected skips) fail the workflow.
+    runs-on: [self-hosted, cuda]
+    timeout-minutes: 60
+    continue-on-error: false
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -22,6 +56,34 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install test dependencies
-        run: python -m pip install --upgrade pip torch numpy
-      - name: Run regression tests
-        run: python -m unittest discover -s tests -v
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "torch>=2.4,<3"
+          python -m pip install -r requirements.txt
+      - name: Verify CUDA is available
+        run: python -c "import torch; assert torch.cuda.is_available(), 'CUDA required for gpu-tests job'; print(torch.cuda.get_device_name(0))"
+      - name: Run GPU test classes
+        id: gpu-tests
+        run: |
+          set -o pipefail
+          python -m unittest -v \
+            tests.test_gpu.CudaRegressionTests \
+            tests.test_cuda_graphs.CudaGraphGpuTests \
+            tests.test_training_graphs.TrainingGraphGpuTests \
+            tests.test_triton_fusions.TritonFusionTests \
+            tests.test_compute_schedule.ComputeScheduleGpuTests \
+            tests.test_sequence_batching.SequenceBatchingGpuTests \
+            tests.test_time_views.TimeViewGpuTests \
+            tests.test_memory_lifetime.MemoryLifetimeGpuTests \
+            tests.test_innovation_memory.InnovationMemoryGpuTests \
+            2>&1 | tee gpu-tests.log
+      - name: Fail if GPU tests were skipped
+        run: |
+          if grep -Eq "skipped=[1-9]" gpu-tests.log; then
+            echo "GPU tests reported skips; expected zero skips on a CUDA runner:"
+            grep -E "skipped" gpu-tests.log || true
+            exit 1
+          fi
+          echo "No GPU test skips detected."
+      - name: Run Triton mixed correctness audit
+        run: python tests/check_triton_mixed.py --output triton_correctness.json

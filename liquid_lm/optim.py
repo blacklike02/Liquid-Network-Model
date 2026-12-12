@@ -91,8 +91,15 @@ class MuonAdamWHybrid:
         self.adamw.zero_grad(set_to_none=set_to_none)
 
     def step(self, closure=None):
+        # Evaluate the closure once, before either optimizer consumes the
+        # gradients it produces; passing it to both would run it twice.
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         self.muon.step()
-        return self.adamw.step(closure)
+        self.adamw.step()
+        return loss
 
     def state_dict(self) -> dict:
         return {"muon": self.muon.state_dict(), "adamw": self.adamw.state_dict()}
@@ -172,6 +179,58 @@ def make_scheduler(
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
+def _is_no_decay(name: str) -> bool:
+    """Biases, normalization gains and the learned initial hidden state h0
+    must not be weight-decayed."""
+    leaf = name.rsplit(".", 1)[-1]
+    if leaf == "bias":
+        return True
+    if "norm" in name and leaf in ("weight", "gain"):
+        return True
+    parts = name.split(".")
+    return "h0" in parts
+
+
+def _adamw_param_groups(named_params, weight_decay):
+    decay, no_decay = [], []
+    for name, p in named_params:
+        if not p.requires_grad:
+            continue
+        (no_decay if _is_no_decay(name) else decay).append(p)
+    groups = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": weight_decay})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
+
+
+class _LazyFusedAdamW(torch.optim.AdamW):
+    """AdamW that retries without fused kernels if the first fused step fails.
+
+    Construction-time fallback is not enough: some fused kernels only fail
+    at step time (unsupported dtype/device combination), after gradients
+    exist. On the first such failure the optimizer rebuilds itself unfused
+    and retries the same step, so no update is silently lost.
+    """
+
+    def __init__(self, param_groups, **kwargs):
+        kwargs.pop("fused", None)
+        super().__init__(param_groups, fused=True, **kwargs)
+        self._fused_failed = False
+
+    def step(self, closure=None):
+        if self._fused_failed:
+            return super().step(closure)
+        try:
+            return super().step(closure)
+        except (RuntimeError, TypeError):
+            self._fused_failed = True
+            for group in self.param_groups:
+                group["fused"] = False
+            return super().step(closure)
+
+
 def make_optimizer(model, args, device):
     if args.optimizer == "muon":
         base = get_base_model(model)
@@ -180,26 +239,29 @@ def make_optimizer(model, args, device):
         if out_linear.bias is not None:
             excluded_ids.add(id(out_linear.bias))
         muon_params, adamw_params = [], []
-        for p in base.parameters():
+        for name, p in base.named_parameters():
             if not p.requires_grad:
                 continue
             if p.ndim != 2 or id(p) in excluded_ids:
-                adamw_params.append(p)
+                adamw_params.append((name, p))
             else:
                 muon_params.append(p)
         print(
             f"[OPT] Muon: {sum(p.numel() for p in muon_params):,} параметров "
-            f"(hidden-матрицы) | AdamW: {sum(p.numel() for p in adamw_params):,}"
+            f"(hidden-матрицы) | AdamW: {sum(p.numel() for _, p in adamw_params):,}"
         )
         muon = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum,
                     weight_decay=args.weight_decay, ns_steps=args.muon_ns_steps)
-        adamw = torch.optim.AdamW(adamw_params, lr=args.lr,
-                                  weight_decay=args.weight_decay, betas=(0.9, 0.95))
+        adamw = torch.optim.AdamW(
+            _adamw_param_groups(adamw_params, args.weight_decay), lr=args.lr,
+            weight_decay=args.weight_decay, betas=(0.9, 0.95),
+        )
         return MuonAdamWHybrid(muon, adamw)
+    groups = _adamw_param_groups(get_base_model(model).named_parameters(), args.weight_decay)
     kwargs = dict(lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
     if device.type == "cuda":
         try:
-            return torch.optim.AdamW(model.parameters(), fused=True, **kwargs)
+            return _LazyFusedAdamW(groups, **kwargs)
         except (TypeError, RuntimeError):
             pass
-    return torch.optim.AdamW(model.parameters(), **kwargs)
+    return torch.optim.AdamW(groups, **kwargs)

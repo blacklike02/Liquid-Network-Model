@@ -35,7 +35,8 @@ class RepeatedOutputReference(LiquidLanguageModel):
             hidden = self.initial_hidden(batch_size, tokens.device)
         else:
             hidden = list(hidden)
-            state_count = self.num_layers + int(self.innovation_memory is not None)
+            # Mirror production: recurrent_state_count accounts for recurrent_passes.
+            state_count = self.recurrent_state_count + int(self.innovation_memory is not None)
             if len(hidden) > state_count:
                 conv_buf = hidden[state_count]
                 hidden = hidden[:state_count]
@@ -45,7 +46,8 @@ class RepeatedOutputReference(LiquidLanguageModel):
             if conv_buf is None:
                 conv_buf = x.new_zeros(batch_size, self._conv_left_pad, x.size(-1))
             x_ext = torch.cat([conv_buf.to(x.dtype), x], dim=1)
-            new_conv_buf = x_ext[:, -self._conv_left_pad:, :]
+            # Mirror production: clone only the small carried tail.
+            new_conv_buf = x_ext[:, -self._conv_left_pad:, :].clone()
             x = x + self.local_conv_layer(x_ext.transpose(1, 2)).transpose(1, 2)
         if fused is None:
             fused = [cell.fused_h_weights() for cell in self.cells]
@@ -120,6 +122,10 @@ def main():
     if args.device == 'cpu' and args.kernel == 'triton':
         parser.error('CPU requires --kernel torch')
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     device = torch.device(args.device)

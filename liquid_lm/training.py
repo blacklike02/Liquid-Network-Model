@@ -84,6 +84,173 @@ def restore_resume_data_settings(args, saved_cfg: dict) -> None:
         args.val_split = saved_val_split
 
 
+# ---------------------------------------------------------------------------
+# Checkpoint schedule fingerprint, RNG state and payload patching
+# ---------------------------------------------------------------------------
+
+# Args that define the LR schedule / step accounting. Persisted in every
+# checkpoint written by training; on resume a mismatch is rejected (mirrors
+# the ARCH_KEYS restore pattern) because silently continuing would run a
+# different schedule than the one the optimizer/scheduler state encodes.
+SCHEDULE_KEYS = (
+    "steps_per_epoch", "grad_accumulation",
+    "warmup_steps", "min_lr_ratio", "stage_lr_ratio", "lr", "muon_lr",
+    "optimizer", "weight_decay",
+)
+
+
+def schedule_fingerprint(args) -> dict:
+    """Schedule-defining args as stored in checkpoints (JSON-friendly)."""
+    fp = {}
+    for name in SCHEDULE_KEYS:
+        value = getattr(args, name, None)
+        fp[name] = None if value is None else (float(value) if isinstance(value, float) else value)
+    return fp
+
+
+def validate_schedule_fingerprint(args, saved_cfg: dict) -> None:
+    """Reject resume when schedule-defining args differ from the checkpoint.
+
+    Old checkpoints without a stored fingerprint are accepted (the scheduler
+    state itself still has to load, see the atomic resume below); new
+    checkpoints always carry one. Total epochs are deliberately excluded:
+    extending training on resume is legitimate, and the loaded scheduler
+    state (step count + base LRs) keeps the remaining decay consistent.
+    """
+    saved = saved_cfg.get("schedule_fingerprint")
+    if not isinstance(saved, dict):
+        return
+    current = schedule_fingerprint(args)
+    mismatches = []
+    for name in SCHEDULE_KEYS:
+        if name not in saved:
+            continue
+        if current.get(name) != saved.get(name):
+            mismatches.append(f"{name}: checkpoint={saved.get(name)!r} requested={current.get(name)!r}")
+    if mismatches:
+        raise ValueError(
+            "Resume rejected: schedule-defining arguments differ from the checkpoint "
+            f"({'; '.join(mismatches)}). Re-run with the original schedule or start fresh."
+        )
+
+
+def capture_rng_state() -> dict:
+    """Snapshot CPU (and CUDA, when present) RNG states for exact resume."""
+    state = {"cpu": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        try:
+            state["cuda"] = torch.cuda.get_rng_state_all()
+        except Exception:
+            pass
+    return state
+
+
+def restore_rng_state(state) -> None:
+    """Restore RNG states saved by :func:`capture_rng_state`.
+
+    Old checkpoints without RNG state are accepted silently (skip restore).
+    """
+    if not isinstance(state, dict):
+        return
+    cpu = state.get("cpu")
+    if cpu is not None:
+        torch.set_rng_state(cpu)
+    cuda_states = state.get("cuda")
+    if cuda_states is not None and torch.cuda.is_available():
+        try:
+            torch.cuda.set_rng_state_all(cuda_states)
+        except Exception:
+            pass
+
+
+def _patch_checkpoint_payload(path, updates: dict) -> None:
+    """Atomically merge ``updates`` into an existing checkpoint file.
+
+    ``save_checkpoint`` (model.py) owns the base payload; training-only
+    fields (schedule fingerprint, RNG, bad_epochs, processed_tokens,
+    val-loss breakdown, inference-only marker) are merged here with the
+    same write-temp-then-replace discipline so a failed patch never
+    corrupts the checkpoint ``save_checkpoint`` just wrote.
+    """
+    import os
+    import tempfile
+
+    path = Path(path)
+    payload = load_checkpoint_raw(path, torch.device("cpu"))
+    payload.update(updates)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=f".{path.name}.", suffix=".tmp",
+            dir=path.parent, delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            torch.save(payload, stream)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _save_training_checkpoint(
+    path, model, optimizer, scheduler, scaler, epoch, global_step,
+    train_loss, val_loss, best_val, tokenizer, args,
+    ema_state=None, corpus_sha256=None, bad_epochs=0, processed_tokens=0,
+    val_loss_raw=None, val_loss_ema=None, inference_only=False,
+):
+    """``save_checkpoint`` plus training-owned payload fields.
+
+    ``val_loss`` always means the *candidate* loss used for checkpoint
+    selection (min of raw/EMA when EMA is on); ``val_loss_raw`` and
+    ``val_loss_ema`` record the individual values so the meaning is
+    unambiguous in both best and last files. ``inference_only`` marks
+    EMA-best artifacts whose optimizer/scheduler/scaler states were
+    stripped (they cannot be resumed; use the last checkpoint for that).
+    """
+    save_checkpoint(
+        path, model, optimizer, scheduler, scaler, epoch, global_step,
+        train_loss, val_loss, best_val, tokenizer, args,
+        ema_state=ema_state, corpus_sha256=corpus_sha256,
+    )
+    updates = {
+        "schedule_fingerprint": schedule_fingerprint(args),
+        "rng_state": capture_rng_state(),
+        "bad_epochs": int(bad_epochs),
+        "processed_tokens": int(processed_tokens),
+        "val_loss_raw": val_loss_raw,
+        "val_loss_ema": val_loss_ema,
+        "inference_only": bool(inference_only),
+    }
+    if inference_only:
+        updates["optimizer_state"] = None
+        updates["scheduler_state"] = None
+        updates["scaler_state"] = None
+    _patch_checkpoint_payload(path, updates)
+
+
+def _last_lrs(optimizer, scheduler) -> list:
+    """All param-group LRs, preferring the scheduler's view when available."""
+    get_last = getattr(scheduler, "get_last_lr", None)
+    if callable(get_last):
+        try:
+            lrs = [float(v) for v in get_last()]
+            if lrs:
+                return lrs
+        except Exception:
+            pass
+    return [float(g["lr"]) for g in optimizer.param_groups]
+
+
+def _lr_metrics(optimizer, scheduler) -> dict:
+    """``train/lr`` (first group, backward compatible) plus per-group LRs."""
+    lrs = _last_lrs(optimizer, scheduler)
+    metrics = {"train/lr": lrs[0] if lrs else 0.0}
+    for i, lr in enumerate(lrs):
+        metrics[f"train/lr_group{i}"] = lr
+    return metrics
+
+
 def validate_training_targets(train_mask, split: int) -> None:
     """Reject loss masks that leave the entire training split without targets."""
     mask = np.asarray(train_mask, dtype=bool)
@@ -347,8 +514,12 @@ class EMA:
         obj = cls.__new__(cls)
         obj.decay = float(decay)
         obj.updates = int(state.get("updates", 0))
-        obj.shadow = {k: v.to(device=device) if device is not None else v
-                      for k, v in state["shadow"].items()}
+        # Clone so later in-place EMA updates never alias/mutate the payload.
+        obj.shadow = {
+            k: (v.detach().clone().to(device=device) if device is not None
+                else v.detach().clone())
+            for k, v in state["shadow"].items()
+        }
         return obj
 
     def state_dict(self):
@@ -381,12 +552,15 @@ class EMA:
 def evaluate(
     model, data, batch_size, seq_len, state_carry, device,
     split_start, split_end, batches, amp_dtype,
-    train_mask=None, anchors=None, anchor_ratio=0.0,
+    train_mask=None, anchors=None, anchor_ratio=0.0, seed=1234,
 ):
     model.eval()
     base_model = get_base_model(model)
     gen = torch.Generator(device=data.device)
-    gen.manual_seed(1234)
+    # Deterministic per call; the caller rotates the seed by epoch so the
+    # same validation windows are not reused every epoch, while raw and EMA
+    # weights evaluated in one epoch share the seed and stay paired.
+    gen.manual_seed(int(seed))
     loss_sum = torch.zeros((), device=data.device)
     token_sum = torch.zeros((), device=data.device)
     span = seq_len * state_carry
@@ -422,6 +596,68 @@ def evaluate(
     return (loss_sum / torch.clamp(token_sum, min=1.0)).item()
 
 
+def _evaluate_test_split(args, model, tokenizer, device, amp_dtype):
+    """Evaluate a held-out test split after training (never for selection).
+
+    Defensive by design: the data/tokenizer layer may not expose a test
+    split yet. Probes, in order: ``encode_corpus_split(..., split="test")``
+    style outputs, a ``test`` attribute on the tokenizer module, and a
+    ``test_split`` attribute on ``args``. Returns ``None`` (no-op) when no
+    test split is available.
+    """
+    import liquid_lm.tokenizer as _tok_mod
+
+    test_encoded = None
+    test_start = test_end = None
+    encode_split = getattr(_tok_mod, "encode_corpus_split", None)
+    if callable(encode_split):
+        for kwargs in ({"split": "test"}, {"which": "test"}, {"test": True}):
+            try:
+                result = encode_split(
+                    tokenizer, getattr(args, "test_text", ""), 0.0,
+                    getattr(args, "data_split_policy", "legacy_tokens"), **kwargs,
+                )
+            except TypeError:
+                continue
+            except Exception:
+                break
+            if isinstance(result, (tuple, list)) and len(result) >= 2:
+                test_encoded, test_start = result[0], result[1]
+                test_end = len(test_encoded)
+            break
+    if test_encoded is None:
+        candidate = getattr(_tok_mod, "test_split", None)
+        if candidate is not None:
+            test_encoded = candidate
+    if test_encoded is None:
+        candidate = getattr(args, "test_split", None)
+        if candidate is not None:
+            test_encoded = candidate
+    if test_encoded is None:
+        print("[TEST] No test split exposed by the data layer; skipping.")
+        return None
+
+    encoded_np = np.asarray(test_encoded)
+    if encoded_np.ndim != 1 or len(encoded_np) == 0:
+        print("[TEST] Test split is empty; skipping.")
+        return None
+    if test_start is None:
+        test_start, test_end = 0, len(encoded_np)
+    data = torch.from_numpy(encoded_np.astype(np.int32))
+    if device.type == "cuda":
+        data = data.to(device)
+    seq_len = int(getattr(args, "seq_len", 128))
+    state_carry = max(1, int(getattr(args, "state_carry", 1)))
+    if len(encoded_np) <= seq_len * state_carry + 2:
+        print("[TEST] Test split too small for seq_len/state_carry; skipping.")
+        return None
+    return evaluate(
+        model, data, int(getattr(args, "batch_size", 16)), seq_len, state_carry,
+        device, int(test_start), int(test_end),
+        int(getattr(args, "eval_batches", 30)), amp_dtype, seed=987654,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Training loop
 # ---------------------------------------------------------------------------
@@ -447,6 +683,7 @@ def _run_training(args, device, resources):
     global_step = 0
     best_val = math.inf
     bad_epochs = 0
+    processed_tokens = 0
     resume_payload = None
 
     resume_tokenizer = None
@@ -481,8 +718,16 @@ def _run_training(args, device, resources):
                 print(f"[RESUME] {name}: {current} -> {saved} (from checkpoint)")
                 setattr(args, name, saved)
         saved_sha = resume_payload.get("corpus_sha256")
-        if saved_sha and saved_sha != corpus_sha:
-            print("[RESUME] WARNING: the corpus differs from the one used to train the checkpoint.")
+        if saved_sha != corpus_sha and not getattr(args, "resume_allow_corpus_change", False):
+            # A missing hash counts as a mismatch: without it we cannot prove
+            # the corpus (and therefore the split/token meanings) is unchanged.
+            raise ValueError(
+                "Resume rejected: corpus differs from the checkpoint "
+                f"(saved sha256={saved_sha!r}, current={corpus_sha!r}). "
+                "Pass --resume-allow-corpus-change to override explicitly."
+            )
+        if saved_sha != corpus_sha:
+            print("[RESUME] WARNING: corpus changed (explicitly allowed).")
     else:
         kind = args.tokenizer
         if kind == "bpe" and not _HAS_TOKENIZERS:
@@ -645,6 +890,8 @@ def _run_training(args, device, resources):
         )
         load_model_state_compat(teacher, teacher_payload.pop("model_state"))
         teacher.eval()
+        if args.kernel != "torch":
+            teacher.set_kernel(args.kernel)
         teacher.set_sequence_batching(getattr(args, "sequence_batching", False))
         for p in teacher.parameters():
             p.requires_grad = False
@@ -672,16 +919,36 @@ def _run_training(args, device, resources):
         print(f"[EMA] Enabled (decay={args.ema_decay})")
 
     if resume_payload is not None:
+        # Schedule fingerprint first: a different schedule than the one the
+        # saved optimizer/scheduler state encodes must never resume silently.
+        # Stored at payload top level; also accept it inside config for
+        # forward compatibility with other writers.
+        fingerprint_source = resume_payload.get("schedule_fingerprint")
+        if not isinstance(fingerprint_source, dict):
+            fingerprint_source = (resume_payload.get("config") or {}).get("schedule_fingerprint")
+        validate_schedule_fingerprint(args, {"schedule_fingerprint": fingerprint_source})
+        # Atomic load: optimizer, scheduler and scaler either all restore or
+        # the resume fails. Continuing with a fresh optimizer but restored
+        # epoch/step/best_val would silently change the training trajectory.
         try:
             optimizer.load_state_dict(resume_payload["optimizer_state"])
             scheduler.load_state_dict(resume_payload["scheduler_state"])
+            if scaler is not None and resume_payload.get("scaler_state"):
+                scaler.load_state_dict(resume_payload["scaler_state"])
         except (RuntimeError, ValueError, KeyError, TypeError) as exc:
-            print(f"[RESUME] Optimizer/scheduler state не подошёл ({exc}); свежие.")
-        if scaler is not None and resume_payload.get("scaler_state"):
-            scaler.load_state_dict(resume_payload["scaler_state"])
+            raise RuntimeError(
+                "Resume rejected: optimizer/scheduler/scaler state does not match "
+                f"the current model/optimizer ({exc}). Refusing to continue with a "
+                "fresh optimizer under restored epoch/step counters; start a new "
+                "run or resume from a compatible checkpoint."
+            ) from exc
         start_epoch = int(resume_payload["epoch"])
         global_step = int(resume_payload.get("global_step", 0))
         best_val = float(resume_payload.get("best_val", resume_payload["val_loss"]))
+        bad_epochs = int(resume_payload.get("bad_epochs", 0))
+        processed_tokens = int(resume_payload.get("processed_tokens", 0))
+        # Old checkpoints have no RNG state: skip restore (backward compatible).
+        restore_rng_state(resume_payload.get("rng_state"))
         print(f"[RESUME] Продолжаем с эпохи {start_epoch + 1}, best_val={best_val:.6f}")
     del resume_payload
 
@@ -696,7 +963,7 @@ def _run_training(args, device, resources):
     resources.callback(train_logger.close)
 
     tokens_per_sec = 0.0
-    processed_tokens = 0
+    # processed_tokens was restored from the checkpoint above on resume.
     stop_reason = None
     managed_metrics = {}
     stop_ids = default_stop_ids(tokenizer)
@@ -719,6 +986,7 @@ def _run_training(args, device, resources):
 
         model.train()
         loss_sum = torch.zeros((), device=device)
+        objective_sum_total = torch.zeros((), device=device)
         token_sum = torch.zeros((), device=device)
         finite_ok = torch.ones((), dtype=torch.bool, device=device)
         epoch_start = time.perf_counter()
@@ -797,6 +1065,7 @@ def _run_training(args, device, resources):
                     loss.backward()
 
                 loss_sum += sum_loss.detach().float()
+                objective_sum_total += objective_sum.detach().float()
                 token_sum += valid_count.float()
                 finite_ok &= torch.isfinite(raw_loss.detach())
                 finite_ok &= torch.isfinite(loss.detach())
@@ -844,6 +1113,12 @@ def _run_training(args, device, resources):
                     global_step += 1
                     if ema is not None:
                         ema.update(model)
+                    # Log grad norm at every update step, not only when the
+                    # periodic step log below happens to coincide with one.
+                    if grad_norm_value is not None:
+                        train_logger.log(
+                            {"train/grad_norm": grad_norm_value}, step=global_step,
+                        )
 
             if step % max(1, args.steps_per_epoch // 5) == 0:
                 current_lr = optimizer.param_groups[0]["lr"]
@@ -856,7 +1131,8 @@ def _run_training(args, device, resources):
                     f"loss={step_loss:.4f} | "
                     f"lr={current_lr:.6g}"
                 )
-                step_metrics = {"train/loss_running": step_loss, "train/lr": current_lr}
+                step_metrics = {"train/loss_running": step_loss}
+                step_metrics.update(_lr_metrics(optimizer, scheduler))
                 if grad_norm_value is not None:
                     step_metrics["train/grad_norm"] = grad_norm_value
                 train_logger.log(step_metrics, step=global_step)
@@ -870,11 +1146,14 @@ def _run_training(args, device, resources):
         processed_tokens += tokens_seen
         tokens_per_sec = tokens_seen / max(elapsed, 1e-9)
 
+        # Rotate the validation seed by epoch; raw and EMA evaluations in
+        # this epoch share it, so they stay paired on identical windows.
+        val_seed = 1234 + epoch
         val_loss = evaluate(
             model, data, args.batch_size, args.seq_len, epoch_state_carry,
             device, split, corpus_tokens, args.eval_batches, amp_dtype,
             train_mask=train_mask, anchors=val_dialogue_anchors,
-            anchor_ratio=args.dialogue_anchor_ratio,
+            anchor_ratio=args.dialogue_anchor_ratio, seed=val_seed,
         )
 
         val_loss_ema = None
@@ -887,13 +1166,17 @@ def _run_training(args, device, resources):
                 model, data, args.batch_size, args.seq_len, epoch_state_carry,
                 device, split, corpus_tokens, args.eval_batches, amp_dtype,
                 train_mask=train_mask, anchors=val_dialogue_anchors,
-                anchor_ratio=args.dialogue_anchor_ratio,
+                anchor_ratio=args.dialogue_anchor_ratio, seed=val_seed,
             )
             if val_loss_ema < val_loss:
                 using_ema_weights = True
             else:
                 restore_float_state(model, ema_backup)
 
+        # val/loss semantics: the candidate used for checkpoint selection
+        # (min of raw/EMA when EMA is on). val/loss_raw and val/loss_ema
+        # record the individual values; both checkpoint files store the
+        # same candidate in val_loss plus the breakdown.
         candidate = val_loss if val_loss_ema is None else min(val_loss, val_loss_ema)
         train_ppl = math.exp(min(train_loss, 20.0))
         val_ppl = math.exp(min(candidate, 20.0))
@@ -910,23 +1193,37 @@ def _run_training(args, device, resources):
             "train/perplexity": train_ppl,
             "val/loss": candidate,
             "val/perplexity": val_ppl,
-            "train/lr": current_lr,
             "perf/tokens_per_sec": tokens_per_sec,
         }
+        epoch_metrics.update(_lr_metrics(optimizer, scheduler))
         if val_loss_ema is not None:
+            epoch_metrics["val/loss_raw"] = val_loss
             epoch_metrics["val/loss_ema"] = val_loss_ema
+        if args.kd_alpha > 0:
+            # Blended KD objective, kept separate from the CE train/loss.
+            epoch_metrics["train/objective"] = (
+                objective_sum_total / torch.clamp(token_sum, min=1.0)
+            ).item()
         train_logger.log(epoch_metrics, step=global_step)
 
         improved = candidate < best_val
         if improved:
             best_val = candidate
             bad_epochs = 0
-            save_checkpoint(
+            # An EMA-best artifact holds EMA weights in model_state, which do
+            # not match the live optimizer moments: strip optimizer/scheduler/
+            # scaler state (inference-only, marked via inference_only) instead
+            # of persisting a resumable-looking but inconsistent checkpoint.
+            # The last checkpoint remains the resumable artifact.
+            _save_training_checkpoint(
                 checkpoint_path, model, optimizer, scheduler, scaler,
                 epoch, global_step, train_loss, candidate, best_val,
                 tokenizer, args,
                 ema_state=ema.state_dict() if ema is not None else None,
                 corpus_sha256=corpus_sha,
+                bad_epochs=bad_epochs, processed_tokens=processed_tokens,
+                val_loss_raw=val_loss, val_loss_ema=val_loss_ema,
+                inference_only=using_ema_weights,
             )
             print(f"[SAVE] New best -> {checkpoint_path}" + (" (EMA)" if using_ema_weights else ""))
         else:
@@ -953,12 +1250,17 @@ def _run_training(args, device, resources):
 
         stop_reason = control.stop_reason() if control is not None else None
         if epoch % max(1, args.save_every) == 0 or epoch == total_epochs or stop_reason:
-            save_checkpoint(
+            # Same val_loss meaning as the best file: the selection candidate,
+            # with val_loss_raw/val_loss_ema carrying the breakdown.
+            _save_training_checkpoint(
                 last_checkpoint_path, model, optimizer, scheduler, scaler,
-                epoch, global_step, train_loss, val_loss, best_val,
+                epoch, global_step, train_loss, candidate, best_val,
                 tokenizer, args,
                 ema_state=ema.state_dict() if ema is not None else None,
                 corpus_sha256=corpus_sha,
+                bad_epochs=bad_epochs, processed_tokens=processed_tokens,
+                val_loss_raw=val_loss, val_loss_ema=val_loss_ema,
+                inference_only=False,
             )
             print(f"[SAVE] Last -> {last_checkpoint_path}")
 
@@ -981,9 +1283,13 @@ def _run_training(args, device, resources):
         if args.patience > 0 and bad_epochs >= args.patience:
             if not in_long_stage and long_epochs > 0:
                 # Do not skip the long-context stage: fast-forward the LR
-                # schedule to its start and continue from there.
-                for _ in range((args.epochs - epoch) * updates_per_epoch):
+                # schedule to its start and continue from there. global_step
+                # advances with the scheduler so step accounting (logging,
+                # checkpoints, resume) stays consistent with the schedule.
+                skipped = (args.epochs - epoch) * updates_per_epoch
+                for _ in range(skipped):
                     scheduler.step()
+                global_step += skipped
                 print(
                     f"[EARLY STOP] {args.patience} эпох без улучшения в основной стадии "
                     f"— переход к стадии длинного контекста."
@@ -1039,6 +1345,18 @@ def _run_training(args, device, resources):
     print("\n==========================================")
     print(f"[SYSTEM] {cuda_memory_report()}")
 
+    # Held-out test evaluation: only after training completes, only when
+    # explicitly requested, and never used for checkpoint selection. The
+    # data layer may not expose a test split yet (another agent owns it);
+    # probe defensively so this stays a no-op until it does.
+    test_loss = None
+    if getattr(args, "eval_test_split", False):
+        test_loss = _evaluate_test_split(
+            args, best_model, best_tokenizer, device, amp_dtype,
+        )
+        if test_loss is not None:
+            print(f"[TEST] loss={test_loss:.4f}")
+
     info = {
         "device": str(device),
         "pytorch": torch.__version__,
@@ -1060,6 +1378,9 @@ def _run_training(args, device, resources):
         "best_epoch": best_payload["epoch"],
         "train_loss": best_payload["train_loss"],
         "val_loss": best_payload["val_loss"],
+        "val_loss_raw": best_payload.get("val_loss_raw"),
+        "val_loss_ema": best_payload.get("val_loss_ema"),
+        "test_loss": test_loss,
         "config": best_payload["config"],
         "amp": str(amp_dtype),
         "ema_decay": args.ema_decay,

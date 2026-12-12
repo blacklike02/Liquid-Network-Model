@@ -75,6 +75,13 @@ class InnovationMemory(nn.Module):
             q = F.normalize(q, dim=-1, eps=1e-6)
             k = F.normalize(k, dim=-1, eps=1e-6)
             v = torch.tanh(v)
+            expected_flat = (x.size(0), self.memory_dim * self.memory_dim)
+            expected_matrix = (x.size(0), self.memory_dim, self.memory_dim)
+            if tuple(state.shape) not in (expected_flat, expected_matrix):
+                raise ValueError(
+                    f"InnovationMemory state must have shape {expected_flat} "
+                    f"(or {expected_matrix}), got {tuple(state.shape)}"
+                )
             memory = state.to(dtype).reshape(x.size(0), self.memory_dim, self.memory_dim)
             rate = self._decay_rate(controls)
             decayed = memory * torch.exp(-dt * rate).unsqueeze(-1)

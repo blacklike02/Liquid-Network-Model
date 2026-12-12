@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import platform
 import statistics
 import sys
@@ -34,7 +35,10 @@ def main():
     from liquid_lm.training import kd_loss_topk
 
     torch.set_num_threads(args.threads)
-    torch.set_num_interop_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
 
     def measure(fn):
         for _ in range(args.warmup):
@@ -46,6 +50,20 @@ def main():
             samples.append((time.perf_counter() - start) * 1000)
         return {"median_ms": statistics.median(samples), "samples_ms": samples}
 
+    def measure_paired(fns):
+        """Time two cases in alternating order per repeat (paired-alternating)."""
+        for fn in fns:
+            for _ in range(args.warmup):
+                fn()
+        samples = [[] for _ in fns]
+        for repeat in range(args.repeats):
+            order = range(len(fns)) if repeat % 2 == 0 else reversed(range(len(fns)))
+            for index in order:
+                start = time.perf_counter()
+                fns[index]()
+                samples[index].append((time.perf_counter() - start) * 1000)
+        return [{"median_ms": statistics.median(s), "samples_ms": s} for s in samples]
+
     result = {
         "python": platform.python_version(), "platform": platform.platform(),
         "processor": platform.processor(), "torch": str(torch.__version__),
@@ -54,6 +72,9 @@ def main():
         "warmup": args.warmup, "repeats": args.repeats,
         "source_root": str(args.source_root.resolve()), "cases": {},
     }
+    # Build both gate cases first, then time them in alternating order per
+    # repeat so clock/order bias is shared (paired-alternating invariant).
+    train_cases = []
     for gate, wiring in (("ltc", "dense"), ("cfc", "dense")):
         torch.manual_seed(1234)
         model = LiquidLanguageModel(
@@ -63,15 +84,20 @@ def main():
         tokens = torch.randint(0, 512, (4, 32))
         targets = torch.randint(0, 512, (4, 32))
 
-        def train_forward_backward():
-            model.zero_grad(set_to_none=True)
-            logits, _ = model(tokens)
-            loss = F.cross_entropy(logits.reshape(-1, 512), targets.reshape(-1))
-            loss.backward()
-            return loss
+        def make_train_fn(model=model, tokens=tokens, targets=targets):
+            def train_forward_backward():
+                model.zero_grad(set_to_none=True)
+                logits, _ = model(tokens)
+                loss = F.cross_entropy(logits.reshape(-1, 512), targets.reshape(-1))
+                loss.backward()
+                return loss
+            return train_forward_backward
 
-        loss = train_forward_backward()
-        case = measure(train_forward_backward)
+        train_cases.append((gate, wiring, model, make_train_fn()))
+    for (gate, wiring, model, fn), case in zip(train_cases, measure_paired([c[3] for c in train_cases])):
+        # Recompute after measure(): the timed repeats overwrote .grad, so the
+        # pre-measure checksum would describe a stale backward pass.
+        loss = fn()
         case.update({
             "batch_size": 4, "seq_len": 32, "hidden_size": 64, "num_layers": 2,
             "vocab_size": 512, "loss": loss.item(),
@@ -128,9 +154,13 @@ def main():
     kd.update({"positions": 128, "vocab_size": 8000, "k": 32, "temperature": 2.,
                "scope": "KD loss + backward; excludes model"})
     result["cases"]["kd_topk"] = kd
+    for case in result["cases"].values():
+        for key in ("median_ms", "loss", "gradient_checksum", "tokens_per_second"):
+            if key in case and not math.isfinite(case[key]):
+                raise RuntimeError(f"nonfinite benchmark metric {key}={case[key]}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(json.dumps({name: round(case["median_ms"], 3) for name, case in result["cases"].items()}))
+    args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+    print(json.dumps({name: round(case["median_ms"], 3) for name, case in result["cases"].items()}, allow_nan=False))
 
 
 if __name__ == "__main__":

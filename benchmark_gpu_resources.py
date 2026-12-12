@@ -284,6 +284,10 @@ def main():
         for model in models:
             if model.set_kernel(args.kernel) != args.kernel:
                 raise RuntimeError("Requested backend is unavailable")
+        # Private _can_batch_sequence is acceptable here: this benchmark must
+        # reproduce the exact production sequence-batching decision to select
+        # the reference slicing; there is no public equivalent. The decision
+        # is also recorded via row["sequence_path"] below.
         full_slice = not before._can_batch_sequence(args.seq_len)
         generator = torch.Generator().manual_seed(789)
         tokens = torch.randint(args.vocab_size, (args.batch_size, args.seq_len), generator=generator).to(device)

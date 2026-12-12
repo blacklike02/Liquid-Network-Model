@@ -106,7 +106,7 @@ provides fixed-size memory and generation cost linear in sequence length.
 **Required**
 
 - Python **3.9+**
-- `torch` (2.x recommended; `torch.compile` requires 2.0+)
+- `torch` **2.4+** (native `F.rms_norm` and the current autocast API are required)
 - `numpy`
 
 **Optional**

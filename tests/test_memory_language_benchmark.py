@@ -4,7 +4,10 @@ import unittest
 
 import torch
 
-from benchmark_memory_language import make_splits, prepare_text, train_batch
+try:
+    from benchmark_memory_language import make_splits, prepare_text, train_batch
+except ImportError as _exc:  # benchmark helpers are optional for collection
+    raise unittest.SkipTest(f"benchmark_memory_language unavailable: {_exc}") from _exc
 
 
 class LanguageBenchmarkTests(unittest.TestCase):

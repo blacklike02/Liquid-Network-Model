@@ -1,9 +1,43 @@
-"""Own and terminate a stage's process tree, including orphaned descendants."""
+"""Own and terminate a stage's process tree, including orphaned descendants.
+
+Windows: a Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE owns the whole
+tree, so closing it terminates every descendant even if the controller dies.
+
+POSIX has no equivalent container. The controller therefore asks the kernel
+(PR_SET_PDEATHSIG) to deliver SIGTERM to the stage wrapper when the controller
+dies, and the wrapper applies the same mechanism (SIGKILL) to the stage child,
+so the chain controller -> wrapper -> stage propagates termination. A /proc
+ancestry sweep in close() is a fallback for descendants that changed process
+group. Limitation: a descendant that double-forks, calls setsid, and is
+reparented to init before the sweep can still escape both mechanisms.
+"""
 from __future__ import annotations
 
 import os
 import signal
 import subprocess
+
+
+def pdeathsig_preexec(sig):
+    """Return a preexec_fn asking the kernel to signal this child if its parent dies."""
+    parent_pid = os.getpid()
+
+    def preexec():
+        try:
+            import ctypes
+            try:
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            except OSError:
+                libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(1, int(sig), 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+                os._exit(127)
+        except Exception:
+            os._exit(127)
+        # Close the race where the parent died between fork and prctl.
+        if os.getppid() != parent_pid:
+            os._exit(127)
+
+    return preexec
 
 
 class ProcessTree:
@@ -13,6 +47,10 @@ class ProcessTree:
         self.job = None
         if os.name == "nt":
             self._create_windows_job()
+        elif os.name == "posix" and "preexec_fn" not in kwargs:
+            # Controller death -> SIGTERM to the wrapper; the wrapper's own
+            # PDEATHSIG (set in echo_jobs._stage) propagates SIGKILL to the stage.
+            kwargs["preexec_fn"] = pdeathsig_preexec(signal.SIGTERM)
         try:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
@@ -75,18 +113,71 @@ class ProcessTree:
         finally:
             self.api.CloseHandle(handle)
 
-    def close(self):
-        if self.job is not None:
-            self.api.CloseHandle(self.job)
-            self.job = None
-        elif os.name != "nt" and self.process is not None:
+    def _posix_descendants(self, root_pid):
+        """All descendants of root_pid found by scanning /proc (fallback sweep)."""
+        children = {}
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
             try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if self.process is not None:
-            if self.process.poll() is None:
-                self.process.kill()
-            self.process.wait(timeout=10)
-            if self.process.stdin is not None:
-                self.process.stdin.close()
+                with open(f"/proc/{entry}/stat", "rb") as stream:
+                    data = stream.read().decode("utf-8", errors="replace")
+                # comm may contain spaces/parens; fields after the last ')' are ppid/pgrp.
+                rest = data.rsplit(")", 1)[1].split()
+                ppid = int(rest[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children.setdefault(ppid, []).append(int(entry))
+        found, stack = [], list(children.get(root_pid, []))
+        while stack:
+            pid = stack.pop()
+            found.append(pid)
+            stack.extend(children.get(pid, []))
+        return found
+
+    def close(self):
+        """Terminate the tree; never raises so callers can always publish results."""
+        try:
+            if self.job is not None:
+                try:
+                    self.api.CloseHandle(self.job)
+                except Exception:
+                    pass
+                self.job = None
+            elif os.name != "nt" and self.process is not None:
+                # Sweep descendants first (covers setsid escapes), then the group.
+                for pid in self._posix_descendants(self.process.pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                for pid in self._posix_descendants(self.process.pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+            if self.process is not None:
+                try:
+                    if self.process.poll() is None:
+                        self.process.kill()
+                except Exception:
+                    pass
+                try:
+                    self.process.wait(timeout=10)
+                except Exception:
+                    pass
+                try:
+                    if self.process.stdin is not None:
+                        self.process.stdin.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass

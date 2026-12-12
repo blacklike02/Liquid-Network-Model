@@ -162,7 +162,7 @@ class GenerationOptionsRegressionTests(unittest.TestCase):
     def test_invalid_generation_options_are_rejected(self):
         cases = [
             (-1, 0.8, 0, 0.95, 1.05, 128),
-            (10, 0.0, 0, 0.95, 1.05, 128),
+            (10, -0.1, 0, 0.95, 1.05, 128),
             (10, 0.8, -1, 0.95, 1.05, 128),
             (10, 0.8, 0, 1.5, 1.05, 128),
             (10, 0.8, 0, 0.95, 0.0, 128),
@@ -364,6 +364,28 @@ class RecurrentModelRegressionTests(unittest.TestCase):
                     grads = [p.grad for p in model.parameters() if p.grad is not None]
                     self.assertTrue(grads)
                     self.assertTrue(all(torch.isfinite(g).all().item() for g in grads))
+                    # Strengthened: tokenwise streaming of the same weights
+                    # must reproduce logits and gradients (torch reference),
+                    # not merely stay finite.
+                    import copy as _copy
+                    streamed = _copy.deepcopy(model)
+                    streamed.zero_grad(set_to_none=True)
+                    model.zero_grad(set_to_none=True)
+                    full_logits, _ = model(inputs)
+                    F.cross_entropy(full_logits.reshape(-1, 23), targets.reshape(-1)).backward()
+                    hidden, pieces = None, []
+                    for t in range(inputs.size(1)):
+                        step_logits, hidden = streamed(inputs[:, t:t + 1], hidden=hidden)
+                        pieces.append(step_logits)
+                    streamed_logits = torch.cat(pieces, dim=1)
+                    F.cross_entropy(streamed_logits.reshape(-1, 23), targets.reshape(-1)).backward()
+                    torch.testing.assert_close(streamed_logits, full_logits, rtol=1e-4, atol=1e-5)
+                    for (name, p), (_, q) in zip(model.named_parameters(), streamed.named_parameters()):
+                        if p.grad is None:
+                            self.assertIsNone(q.grad, name)
+                        else:
+                            self.assertIsNotNone(q.grad, name)
+                            torch.testing.assert_close(q.grad, p.grad, rtol=1e-3, atol=1e-5, msg=name)
 
 
 class TritonLtcAutogradRegressionTests(unittest.TestCase):

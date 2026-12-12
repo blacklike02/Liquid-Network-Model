@@ -9,6 +9,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import statistics
 import time
@@ -41,6 +42,10 @@ def main():
     if args.hidden < 1 or not 128 <= args.vocab <= 8192:
         parser.error("hidden must be positive; synthetic character vocabulary must be 128..8192")
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # interop pool already started; best-effort single thread
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(271)
@@ -102,8 +107,17 @@ def main():
     eager_seconds = statistics.median(samples["eager"])
     graph_seconds = statistics.median(samples["cuda_graphs"])
     result = dict(torch=torch.__version__, cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(),
-                  precision=args.precision, tf32=False, cpu_threads=torch.get_num_threads(),
+                  precision=args.precision, tf32=False,
+                  tf32_matmul=torch.backends.cuda.matmul.allow_tf32,
+                  tf32_cudnn=torch.backends.cudnn.allow_tf32,
+                  cpu_threads=torch.get_num_threads(),
                   parameters=sum(p.numel() for p in eager.parameters()), kernel=args.kernel,
+                  checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
+                  model_config=dict(vocab_size=eager.vocab_size, hidden_size=eager.hidden_size,
+                                    num_layers=eager.num_layers, ffn_mult=eager.ffn_mult,
+                                    dropout=eager.dropout_rate, zoneout=eager.zoneout,
+                                    recurrent_passes=eager.recurrent_passes,
+                                    memory_slots=eager.memory_slots, memory_dim=eager.memory_dim),
                   recurrent_passes=eager.recurrent_passes, memory_slots=eager.memory_slots,
                   memory_dim=eager.memory_dim, chunk_size=args.chunk_size, new_tokens=args.new_tokens,
                   prompt_tokens=len(tokenizer.encode(prompt)), pairs=args.pairs,
@@ -118,9 +132,13 @@ def main():
                   generated_sample_sha256=hashlib.sha256(cold_text.encode()).hexdigest(),
                   timing_scope="Generation API including prompt, boundary memory work, sampling, token CPU reads and decode; warm timings exclude loading/capture",
                   limitations="Sequential GPU workloads; unlocked clocks and Windows scheduling; same-weight model copies resident for both modes; no network serving benchmark")
+    for key in ("loading_and_copy_seconds", "first_graph_generation_seconds", "warm_eager_seconds",
+                "warm_graph_seconds", "paired_speedup"):
+        if not math.isfinite(result[key]):
+            raise RuntimeError(f"nonfinite benchmark metric {key}={result[key]}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(json.dumps(result, indent=2))
+    args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+    print(json.dumps(result, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
