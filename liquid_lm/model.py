@@ -386,11 +386,12 @@ class LiquidLanguageModel(nn.Module):
         return True
 
     def set_kernel(self, kernel: str) -> str:
-        """Select torch or experimental Triton backend for the LTC substep.
+        """Select torch or experimental Triton backend for the liquid substep.
 
-        Triton supports inference and first-order training backward for LTC + Euler.
-        If unavailable, prints the reason and keeps the PyTorch backend.
-        Returns the backend actually selected.
+        Triton supports inference and first-order training backward for
+        LTC (Euler) and CfC (closed-form) cells; selection stays explicit
+        per cell. If unavailable, prints the reason and keeps the PyTorch
+        backend. Returns the backend actually selected.
         """
         if kernel not in ("torch", "triton"):
             raise ValueError(f"Неизвестный kernel: {kernel!r} (ожидался 'torch' или 'triton')")
@@ -403,8 +404,8 @@ class LiquidLanguageModel(nn.Module):
                 reason = "CUDA is unavailable"
             elif not next(self.parameters()).is_cuda:
                 reason = "the model is not on CUDA"
-            elif self.gate_mode != "ltc":
-                reason = "only --gate-mode ltc is supported"
+            elif self.gate_mode not in ("ltc", "cfc"):
+                reason = "only --gate-mode ltc/cfc is supported"
             if reason is not None:
                 print(f"[KERNEL] triton недоступен ({reason}) — используется torch.")
                 actual = "torch"

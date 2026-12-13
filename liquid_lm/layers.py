@@ -407,6 +407,191 @@ def _ltc_tail_triton_autograd(h, candidate, tau_raw, mix_w, sub_dt, min_tau, mul
         )
     return _ltc_tail_triton(h, candidate, tau_raw, mix_w, sub_dt, min_tau, multi_tau)
 
+
+# ---------------------------------------------------------------------------
+# Triton CfC kernel (experimental: inference + first-order training backward)
+# ---------------------------------------------------------------------------
+#
+# CfC-specific counterpart of the LTC kernels above; a CfC cell never selects
+# the LTC tail, and an LTC cell never selects this kernel (selection is
+# explicit in LiquidCell._use_triton_cfc / _use_triton_tail). The closed-form
+# update, with fused = [f1 | f2 | f3 | f4] (B, 4H), xp = [xp1 | xp2] and
+# tx = [tx1 | tx2] (B, 2H), is
+#   ff1 = tanh(xp1 + f1),  ff2 = tanh(xp2 + f2)
+#   t_interp = sigmoid((f3 + tx1) * dt + (f4 + tx2))
+#   out = ff1 * (1 - t_interp) + t_interp * ff2
+
+_CFC_ELEMENTWISE_BLOCK = 256
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _cfc_kernel(
+        fused_ptr, xp_ptr, tx_ptr, ff1_ptr, ff2_ptr, ti_ptr, out_ptr,
+        sub_dt, n_elements, H,
+        F0: tl.constexpr, F1: tl.constexpr,
+        X0: tl.constexpr, X1: tl.constexpr,
+        T0: tl.constexpr, T1: tl.constexpr,
+        SAVE_INTERMEDIATES: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        row, col = offs // H, offs % H
+        f1 = tl.load(fused_ptr + row * F0 + col * F1, mask, other=0).to(tl.float32)
+        f2 = tl.load(fused_ptr + row * F0 + (col + H) * F1, mask, other=0).to(tl.float32)
+        f3 = tl.load(fused_ptr + row * F0 + (col + 2 * H) * F1, mask, other=0).to(tl.float32)
+        f4 = tl.load(fused_ptr + row * F0 + (col + 3 * H) * F1, mask, other=0).to(tl.float32)
+        x1 = tl.load(xp_ptr + row * X0 + col * X1, mask, other=0).to(tl.float32)
+        x2 = tl.load(xp_ptr + row * X0 + (col + H) * X1, mask, other=0).to(tl.float32)
+        t1 = tl.load(tx_ptr + row * T0 + col * T1, mask, other=0).to(tl.float32)
+        t2 = tl.load(tx_ptr + row * T0 + (col + H) * T1, mask, other=0).to(tl.float32)
+        # PyTorch rounds each addition (and the dt product) to the tensor
+        # dtype before tanh/sigmoid under FP16/BF16; mirror that rounding.
+        D = ff1_ptr.dtype.element_ty
+        s1 = (x1 + f1).to(D).to(tl.float32)
+        s2 = (x2 + f2).to(D).to(tl.float32)
+        ff1 = libdevice.tanh(s1)
+        ff2 = libdevice.tanh(s2)
+        ta = (f3 + t1).to(D).to(tl.float32)
+        tb = (f4 + t2).to(D).to(tl.float32)
+        arg = (ta * sub_dt).to(D).to(tl.float32)
+        arg = (arg + tb).to(D).to(tl.float32)
+        ti = 1.0 / (1.0 + tl.exp(-arg))
+        # Blend in tensor-dtype arithmetic: round each product and the sum.
+        ff1d = ff1.to(D).to(tl.float32)
+        ff2d = ff2.to(D).to(tl.float32)
+        tid = ti.to(D).to(tl.float32)
+        u = (1.0 - tid).to(D).to(tl.float32)
+        p1 = (ff1d * u).to(D).to(tl.float32)
+        p2 = (tid * ff2d).to(D).to(tl.float32)
+        tl.store(out_ptr + offs, p1 + p2, mask)
+        if SAVE_INTERMEDIATES:
+            tl.store(ff1_ptr + offs, ff1, mask)
+            tl.store(ff2_ptr + offs, ff2, mask)
+            tl.store(ti_ptr + offs, ti, mask)
+
+    @triton.jit
+    def _cfc_backward_kernel(
+        ff1_ptr, ff2_ptr, ti_ptr, grad_ptr,
+        grad_fused_ptr, grad_xp_ptr, grad_tx_ptr,
+        sub_dt, n_elements, H, BLOCK: tl.constexpr,
+    ):
+        """Fused first-order backward for the CfC closed-form update."""
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        ff1 = tl.load(ff1_ptr + offs, mask, other=0).to(tl.float32)
+        ff2 = tl.load(ff2_ptr + offs, mask, other=0).to(tl.float32)
+        ti = tl.load(ti_ptr + offs, mask, other=0).to(tl.float32)
+        g = tl.load(grad_ptr + offs, mask, other=0).to(tl.float32)
+        D = ff1_ptr.dtype.element_ty
+        g_ff1 = g * (1.0 - ti)
+        g_ff2 = g * ti
+        g_ti = g * (ff2 - ff1)
+        # Native tanh backward rounds square/subtraction in the tensor dtype
+        # (same emulation as _ltc_activations_backward_kernel).
+        sq1 = (ff1 * ff1).to(D).to(tl.float32)
+        sq2 = (ff2 * ff2).to(D).to(tl.float32)
+        s1 = (1.0 - sq1).to(D).to(tl.float32)
+        s2 = (1.0 - sq2).to(D).to(tl.float32)
+        if D == tl.float32:
+            s1 = libdevice.fma(-ff1, ff1, 1.0)
+            s2 = libdevice.fma(-ff2, ff2, 1.0)
+        g_s1 = g_ff1 * s1
+        g_s2 = g_ff2 * s2
+        g_arg = g_ti * (ti * (1.0 - ti))
+        g_ta = g_arg * sub_dt
+        row, col = offs // H, offs % H
+        base4 = row * (4 * H) + col
+        base2 = row * (2 * H) + col
+        tl.store(grad_fused_ptr + base4, g_s1, mask)
+        tl.store(grad_fused_ptr + base4 + H, g_s2, mask)
+        tl.store(grad_fused_ptr + base4 + 2 * H, g_ta, mask)
+        tl.store(grad_fused_ptr + base4 + 3 * H, g_arg, mask)
+        tl.store(grad_xp_ptr + base2, g_s1, mask)
+        tl.store(grad_xp_ptr + base2 + H, g_s2, mask)
+        tl.store(grad_tx_ptr + base2, g_ta, mask)
+        tl.store(grad_tx_ptr + base2 + H, g_arg, mask)
+
+
+def _cfc_triton(fused, xp, tx, sub_dt, save_intermediates):
+    """Run the fused CfC forward; _CfCStepAutograd supplies its backward."""
+    batch, width = fused.shape
+    hidden = width // 4
+    out = torch.empty((batch, hidden), device=fused.device, dtype=fused.dtype)
+    if save_intermediates:
+        ff1 = torch.empty_like(out)
+        ff2 = torch.empty_like(out)
+        ti = torch.empty_like(out)
+    else:
+        ff1 = ff2 = ti = out
+    block = _CFC_ELEMENTWISE_BLOCK
+    _cfc_kernel[(triton.cdiv(batch * hidden, block),)](
+        fused, xp, tx, ff1, ff2, ti, out,
+        float(sub_dt), batch * hidden, hidden,
+        *fused.stride(), *xp.stride(), *tx.stride(),
+        SAVE_INTERMEDIATES=bool(save_intermediates), BLOCK=block,
+        enable_fp_fusion=False,
+    )
+    return ff1, ff2, ti, out
+
+
+class _CfCStepAutograd(torch.autograd.Function):
+    """Triton CfC closed-form step with a first-order custom backward."""
+
+    @staticmethod
+    def forward(ctx, fused, xp, tx, sub_dt):
+        ff1, ff2, ti, out = _cfc_triton(fused, xp, tx, sub_dt, True)
+        ctx.save_for_backward(ff1, ff2, ti)
+        ctx.sub_dt = float(sub_dt)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        ff1, ff2, ti = ctx.saved_tensors
+        batch, hidden = ff1.shape
+        grad_fused = torch.empty((batch, 4 * hidden), device=ff1.device, dtype=ff1.dtype)
+        grad_xp = torch.empty((batch, 2 * hidden), device=ff1.device, dtype=ff1.dtype)
+        grad_tx = torch.empty((batch, 2 * hidden), device=ff1.device, dtype=ff1.dtype)
+        block = _CFC_ELEMENTWISE_BLOCK
+        _cfc_backward_kernel[(triton.cdiv(batch * hidden, block),)](
+            ff1, ff2, ti, grad_output.contiguous(),
+            grad_fused, grad_xp, grad_tx,
+            ctx.sub_dt, batch * hidden, hidden, BLOCK=block,
+            enable_fp_fusion=False,
+        )
+        return grad_fused, grad_xp, grad_tx, None
+
+
+def _cfc_triton_autograd(fused, xp, tx, sub_dt):
+    # Custom autograd is needed only while recording a backward graph.
+    if torch.is_grad_enabled():
+        return _CfCStepAutograd.apply(fused, xp, tx, float(sub_dt))
+    return _cfc_triton(fused, xp, tx, sub_dt, False)[3]
+
+
+def _cfc_triton_supported(fused, xp, tx, sub_dt) -> bool:
+    """Conservative gate: anything unusual falls back to the Torch CfC path."""
+    if fused.dtype != xp.dtype or fused.dtype != tx.dtype:
+        return False
+    if fused.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return False
+    if not (fused.is_cuda and xp.is_cuda and tx.is_cuda):
+        return False
+    if fused.device != xp.device or fused.device != tx.device:
+        return False
+    if fused.dim() != 2 or xp.dim() != 2 or tx.dim() != 2:
+        return False
+    batch, width = fused.shape
+    if width % 4 != 0 or batch * width == 0:
+        return False
+    hidden = width // 4
+    if xp.shape != (batch, 2 * hidden) or tx.shape != (batch, 2 * hidden):
+        return False
+    if torch.is_tensor(sub_dt) and sub_dt.requires_grad:
+        return False
+    return True
+
 # ---------------------------------------------------------------------------
 # Liquid cell
 # ---------------------------------------------------------------------------
@@ -573,12 +758,27 @@ class LiquidCell(nn.Module):
         """Use the opt-in Triton LTC tail for CUDA inference/training.
 
         The experimental backward supports first-order gradients for LTC + Euler.
+        CfC never selects this LTC tail; it has its own CfC kernel below.
         """
         return (
             self.kernel == "triton"
             and _TRITON_AVAILABLE
             and h.is_cuda
             and self.gate_mode == "ltc"
+        )
+
+    def _use_triton_cfc(self, h: torch.Tensor) -> bool:
+        """Use the opt-in Triton CfC kernel for CUDA inference/training.
+
+        Explicitly CfC-only: an LTC cell never selects this kernel, and a CfC
+        cell never selects the LTC tail. The fused projection is computed by
+        the caller first so unsupported layouts fall back to Torch here.
+        """
+        return (
+            self.kernel == "triton"
+            and _TRITON_AVAILABLE
+            and h.is_cuda
+            and self.gate_mode == "cfc"
         )
     def _ltc_step(
         self, h: torch.Tensor, xp: torch.Tensor, tx: torch.Tensor,
@@ -626,6 +826,8 @@ class LiquidCell(nn.Module):
         interpolation t_interp(x,h,dt) between them — no ODE."""
         H = self.hidden_size
         fused = self._fused_from_h(h, fused_w, fused_b)
+        if self._use_triton_cfc(h) and _cfc_triton_supported(fused, xp, tx, sub_dt):
+            return _cfc_triton_autograd(fused, xp, tx, sub_dt)
         ff1 = torch.tanh(xp[:, :H] + fused[:, :H])
         ff2 = torch.tanh(xp[:, H:] + fused[:, H:2 * H])
         t_a = fused[:, 2 * H:3 * H] + tx[:, :H]

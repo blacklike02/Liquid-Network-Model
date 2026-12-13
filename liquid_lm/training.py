@@ -107,7 +107,7 @@ def restore_resume_data_settings(args, saved_cfg: dict) -> None:
 SCHEDULE_KEYS = (
     "steps_per_epoch", "grad_accumulation",
     "warmup_steps", "min_lr_ratio", "stage_lr_ratio", "lr", "muon_lr",
-    "optimizer", "weight_decay",
+    "optimizer", "weight_decay", "muon_scale",
 )
 
 
@@ -371,6 +371,21 @@ def masked_cross_entropy(logits, targets):
     sum_loss = F.cross_entropy(logits, targets, ignore_index=IGNORE_INDEX, reduction="sum")
     loss = sum_loss / valid_count.clamp(min=1)
     return loss, sum_loss, valid_count
+
+
+def count_valid_targets(y_span, seq_len, warmup=0):
+    """Count supervised targets in a span, excluding TBPTT warmup prefixes.
+
+    With ``warmup > 0`` the first ``warmup`` positions of every subchunk
+    (``seq_len`` wide) carry no loss, so they are excluded here; this keeps
+    the token-weighted gradient renormalization exact over valid tokens.
+    """
+    if warmup <= 0:
+        return (y_span != IGNORE_INDEX).sum()
+    batch, span = y_span.shape
+    carry = span // seq_len
+    valid = y_span.reshape(batch, carry, seq_len)[:, :, warmup:]
+    return (valid != IGNORE_INDEX).sum()
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +706,21 @@ def _run_training(args, device, resources):
         validate_retired_config(saved_cfg)
         restore_resume_data_settings(args, saved_cfg)
         resume_tokenizer = tokenizer_from_checkpoint(resume_payload)
+
+    tbptt_warmup = int(getattr(args, "tbptt_warmup", 0) or 0)
+    if tbptt_warmup < 0:
+        raise ValueError("--tbptt-warmup must be >= 0")
+    if tbptt_warmup >= int(args.seq_len):
+        raise ValueError(
+            f"--tbptt-warmup ({tbptt_warmup}) must be < --seq-len ({args.seq_len}); "
+            "otherwise every subchunk would have no supervised positions."
+        )
+    if tbptt_warmup > 0 and getattr(args, "train_cuda_graphs", False):
+        raise ValueError(
+            "--tbptt-warmup is incompatible with --train-cuda-graphs: the graphed "
+            "chunk forward/backward assumes loss on every position. "
+            "Disable one of the two flags."
+        )
 
     val_split = float(args.val_split)
     if not 0.01 <= val_split <= 0.5:
@@ -1033,7 +1063,9 @@ def _run_training(args, device, resources):
                 anchors=dialogue_anchors, anchor_ratio=args.dialogue_anchor_ratio,
                 train_mask=train_mask,
             )
-            accumulated_valid_tokens += (y_span != IGNORE_INDEX).sum()
+            accumulated_valid_tokens += count_valid_targets(
+                y_span, args.seq_len, tbptt_warmup
+            )
             hidden = None
             memory = chunk_memory_reset(base_model, x_span.shape[0], device)
             t_hidden = None
@@ -1053,15 +1085,34 @@ def _run_training(args, device, resources):
                 yk = y_span[:, k * args.seq_len : (k + 1) * args.seq_len]
                 hidden = chunk_memory_read(base_model, hidden, memory)
 
+                # Interior-loss TBPTT (--tbptt-warmup N): the first N positions
+                # of every subchunk only warm the carried state up (forward
+                # under no_grad, no loss, no backward graph); loss/KD/backward
+                # cover positions >= N. The carried hidden entering the loss
+                # segment is detached, exactly like a subchunk boundary, so
+                # gradients flow only from valid positions. warmup=0 keeps the
+                # original full-subchunk path bit-for-bit.
+                if tbptt_warmup > 0:
+                    with torch.no_grad(), autocast_context(device, amp_dtype):
+                        _, hidden = model(
+                            xk[:, :tbptt_warmup], hidden=hidden
+                        )
+                    hidden = detach_hidden(hidden)
+                    xk_loss = xk[:, tbptt_warmup:]
+                    yk_loss = yk[:, tbptt_warmup:]
+                else:
+                    xk_loss = xk
+                    yk_loss = yk
+
                 # The graph wrapper owns its AMP cache and precision context.
                 # Loss/scaler stay outside capture so masking, accumulation,
                 # dynamic scales and optimizer-skip handling retain their path.
-                graphed = train_graphs(xk, hidden) if train_graphs is not None else None
+                graphed = train_graphs(xk_loss, hidden) if train_graphs is not None else None
                 with autocast_context(device, amp_dtype):
-                    logits, hidden = model(xk, hidden=hidden) if graphed is None else graphed
+                    logits, hidden = model(xk_loss, hidden=hidden) if graphed is None else graphed
                     del graphed
                     raw_loss, sum_loss, valid_count = masked_cross_entropy(
-                        logits.reshape(-1, vocab_size), yk.reshape(-1),
+                        logits.reshape(-1, vocab_size), yk_loss.reshape(-1),
                     )
                     objective_sum = sum_loss
 
@@ -1069,14 +1120,20 @@ def _run_training(args, device, resources):
                         # The teacher now sees the same carried context as the
                         # student (hidden state and chunk memory are carried
                         # across subchunks and reset at the start of a span).
+                        # KD is masked to the same interior positions as CE.
                         with torch.no_grad():
                             t_hidden = chunk_memory_read(teacher, t_hidden, t_memory)
-                            t_logits, t_hidden = teacher(xk, hidden=t_hidden)
+                            if tbptt_warmup > 0:
+                                _, t_hidden = teacher(
+                                    xk[:, :tbptt_warmup], hidden=t_hidden
+                                )
+                                t_hidden = detach_hidden(t_hidden)
+                            t_logits, t_hidden = teacher(xk_loss, hidden=t_hidden)
                             t_hidden = detach_hidden(t_hidden)
                             if k < epoch_state_carry - 1:
                                 t_memory = chunk_memory_write(teacher, t_hidden, t_memory)
                         T = args.kd_temperature
-                        kd_weights = (yk.reshape(-1) != IGNORE_INDEX).float()
+                        kd_weights = (yk_loss.reshape(-1) != IGNORE_INDEX).float()
                         s_flat = logits.reshape(-1, vocab_size)
                         t_flat = t_logits.reshape(-1, vocab_size)
                         if args.kd_topk > 0:

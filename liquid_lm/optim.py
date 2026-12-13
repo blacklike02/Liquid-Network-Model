@@ -26,12 +26,51 @@ def _zeropower_via_newton_schulz5(G, steps):
     return X.to(G.dtype)
 
 
+MUON_SCALE_LEGACY = "legacy"
+MUON_SCALE_RMS = "rms"
+MUON_SCALES = (MUON_SCALE_LEGACY, MUON_SCALE_RMS)
+# Moonlight (Liu et al., arXiv:2502.16982): scale the orthogonalized update
+# so its RMS matches AdamW's typical update RMS (~0.2). For an m x n matrix
+# the NS-orthogonalized update has Frobenius norm ~sqrt(min(m, n)), hence
+# RMS ~ sqrt(min(m, n) / (m * n)) = 1 / sqrt(max(m, n)); multiplying by
+# 0.2 * sqrt(max(m, n)) therefore gives RMS ~= 0.2 for every shape.
+MUON_RMS_TARGET = 0.2
+
+
+def muon_update_scale(rows: int, cols: int, mode: str = MUON_SCALE_LEGACY) -> float:
+    """Per-matrix Muon update scale for an ``rows`` x ``cols`` parameter.
+
+    ``legacy`` is the original Keller Jordan heuristic
+    ``max(1, rows / cols) ** 0.5`` (unchanged default, checkpoint-compatible).
+    ``rms`` is the Moonlight RMS-matched rule
+    ``0.2 * sqrt(max(rows, cols))``.
+    """
+    if mode == MUON_SCALE_LEGACY:
+        return max(1.0, rows / cols) ** 0.5
+    if mode == MUON_SCALE_RMS:
+        return MUON_RMS_TARGET * math.sqrt(max(rows, cols))
+    raise ValueError(f"Unknown Muon scale mode: {mode!r} (expected one of {MUON_SCALES})")
+
+
 class Muon(torch.optim.Optimizer):
     def __init__(self, params, lr=0.02, momentum=0.95, weight_decay=0.0,
-                 nesterov=True, ns_steps=5):
+                 nesterov=True, ns_steps=5, muon_scale=MUON_SCALE_LEGACY):
+        if muon_scale not in MUON_SCALES:
+            raise ValueError(
+                f"Unknown Muon scale mode: {muon_scale!r} (expected one of {MUON_SCALES})"
+            )
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay,
-                        nesterov=nesterov, ns_steps=ns_steps)
+                        nesterov=nesterov, ns_steps=ns_steps, muon_scale=muon_scale)
         super().__init__(params, defaults)
+
+    def load_state_dict(self, state_dict):
+        # Param groups saved before muon_scale existed have no such key;
+        # PyTorch replaces group keys wholesale, so backfill the legacy
+        # default (the rule those checkpoints were trained with) instead
+        # of leaving the key missing.
+        for group in state_dict.get("param_groups", []):
+            group.setdefault("muon_scale", MUON_SCALE_LEGACY)
+        super().load_state_dict(state_dict)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -43,6 +82,9 @@ class Muon(torch.optim.Optimizer):
             lr, momentum = group["lr"], group["momentum"]
             weight_decay, nesterov = group["weight_decay"], group["nesterov"]
             ns_steps = group["ns_steps"]
+            # Old checkpoints predate muon_scale in param_groups; they were
+            # trained with the legacy rule, so default to it on load.
+            muon_scale = group.get("muon_scale", MUON_SCALE_LEGACY)
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -58,7 +100,7 @@ class Muon(torch.optim.Optimizer):
                 buf.mul_(momentum).add_(g)
                 update_src = g.add(buf, alpha=momentum) if nesterov else buf
                 u = _zeropower_via_newton_schulz5(update_src, steps=ns_steps)
-                scale = max(1.0, g.size(-2) / g.size(-1)) ** 0.5
+                scale = muon_update_scale(g.size(-2), g.size(-1), muon_scale)
                 p.add_(u, alpha=-lr * scale)
         return loss
 
@@ -246,12 +288,16 @@ def make_optimizer(model, args, device):
                 adamw_params.append((name, p))
             else:
                 muon_params.append(p)
+        # getattr: programmatic/test arg namespaces predating --muon-scale
+        # keep the legacy default instead of failing.
+        muon_scale = getattr(args, "muon_scale", MUON_SCALE_LEGACY)
         print(
             f"[OPT] Muon: {sum(p.numel() for p in muon_params):,} параметров "
-            f"(hidden-матрицы) | AdamW: {sum(p.numel() for _, p in adamw_params):,}"
+            f"(hidden-матрицы, scale={muon_scale}) | AdamW: {sum(p.numel() for _, p in adamw_params):,}"
         )
         muon = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum,
-                    weight_decay=args.weight_decay, ns_steps=args.muon_ns_steps)
+                    weight_decay=args.weight_decay, ns_steps=args.muon_ns_steps,
+                    muon_scale=muon_scale)
         adamw = torch.optim.AdamW(
             _adamw_param_groups(adamw_params, args.weight_decay), lr=args.lr,
             weight_decay=args.weight_decay, betas=(0.9, 0.95),

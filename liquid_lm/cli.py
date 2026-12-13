@@ -102,6 +102,13 @@ def build_parser():
                              "falls linearly to --min-lr-ratio over the long stage.")
     parser.add_argument("--grad-accumulation", type=int, default=4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--tbptt-warmup", type=int, default=0,
+                        help="Interior-loss TBPTT: within each --state-carry subchunk, the first N "
+                             "positions only warm up the carried state (forward only, no loss, no "
+                             "backward graph); loss/KD cover positions >= N. 0 (default) = loss on "
+                             "every position (current behavior). Must be < --seq-len. Token-weighted "
+                             "normalization stays exact over valid (non-warmup) tokens; validation "
+                             "loss is unchanged. Incompatible with --train-cuda-graphs.")
 
     parser.add_argument("--embedding-dim", type=int, default=384)
     parser.add_argument("--hidden-size", type=int, default=384)
@@ -193,6 +200,11 @@ def build_parser():
     parser.add_argument("--muon-lr", type=float, default=0.02)
     parser.add_argument("--muon-momentum", type=float, default=0.95)
     parser.add_argument("--muon-ns-steps", type=int, default=5)
+    parser.add_argument("--muon-scale", type=str, choices=["legacy", "rms"], default="legacy",
+                        help="Muon per-matrix update scaling (only with --optimizer muon). "
+                             "legacy: max(1, rows/cols)^0.5 (original heuristic, default). "
+                             "rms: Moonlight RMS-matched 0.2*sqrt(max(rows, cols)) so the "
+                             "orthogonalized update RMS ~= 0.2 like AdamW (arXiv:2502.16982).")
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -280,6 +292,10 @@ def validate_training_ranges(args, parser=None) -> None:
     """
     if getattr(args, "recurrent_passes", 1) < 1:
         _fail(parser, "--recurrent-passes must be >= 1")
+    if getattr(args, "tbptt_warmup", 0) < 0:
+        _fail(parser, "--tbptt-warmup must be >= 0")
+    if getattr(args, "tbptt_warmup", 0) >= getattr(args, "seq_len", 128):
+        _fail(parser, "--tbptt-warmup must be < --seq-len")
     if not math.isfinite(args.kd_alpha) or not 0.0 <= args.kd_alpha <= 1.0:
         _fail(parser, "--kd-alpha must be between 0 and 1")
     if not math.isfinite(args.kd_temperature) or args.kd_temperature <= 0.0:
@@ -500,6 +516,12 @@ def main():
         parser.error("--seq-len must be >= 8")
     if args.state_carry < 1:
         parser.error("--state-carry must be >= 1")
+    if getattr(args, "tbptt_warmup", 0) < 0:
+        parser.error("--tbptt-warmup must be >= 0")
+    if getattr(args, "tbptt_warmup", 0) >= args.seq_len:
+        parser.error("--tbptt-warmup must be < --seq-len (every subchunk needs supervised positions)")
+    if getattr(args, "tbptt_warmup", 0) > 0 and getattr(args, "train_cuda_graphs", False):
+        parser.error("--tbptt-warmup is incompatible with --train-cuda-graphs")
     if args.long_epochs < 0:
         parser.error("--long-epochs must be >= 0")
     if args.long_epochs > 0 and args.long_state_carry < 1:
