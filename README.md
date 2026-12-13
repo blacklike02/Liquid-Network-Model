@@ -899,8 +899,14 @@ parameters, checkpoint keys, dropout, zoneout and normalization behavior.
 FP16/BF16 additions and intermediate tanh-backward operations retain PyTorch's
 rounding; the implementation does not claim bitwise equivalence across backends.
 
+CfC cells have a dedicated fused Triton kernel (closed-form forward and
+first-order backward in one launch each, explicit CfC-only selection with
+automatic Torch fallback). On RTX 5050 Laptop it measured ~2x full-model
+CfC train-step speedup vs the Torch path at matched equivalence tolerance;
+LTC cells never select the CfC kernel and vice versa.
+
 Requirements: CUDA, a Triton package compatible with the local PyTorch build,
-and `--gate-mode ltc`. Selecting Triton uses the eager
+and `--gate-mode ltc` or `--gate-mode cfc`. Selecting Triton uses the eager
 recurrent step instead of `torch.compile`; compare full-model tokens/sec for
 both paths before long training runs. Run `--selftest-triton` and
 `python benchmark_triton_tail.py --batch-size 64 --hidden-size 384 --dtype bf16`
@@ -1019,6 +1025,8 @@ The training backend has its separate `--train-cuda-graphs` flag described above
 | `--muon-lr` | `0.02` | Muon learning rate |
 | `--muon-momentum` | `0.95` | Muon momentum |
 | `--muon-ns-steps` | `5` | Newton–Schulz iterations |
+| `--muon-scale` | `legacy` | Muon update scaling: `legacy` (`max(1, rows/cols)^0.5`) or `rms` (Moonlight RMS-matched, update RMS ≈ 0.2 for all shapes). In matched-token A/B on RTX 5050, `rms` reached val loss 2.572/2.574 vs legacy 2.878/2.923 (2 seeds); part of the gain is a larger effective LR at fixed `--muon-lr`, so re-tune `--muon-lr` per mode before adopting as default |
+| `--tbptt-warmup` | `0` | Interior-loss TBPTT: first N positions of each subchunk are forward-only warmup (no loss/backward). Exact token-weighted normalization over valid tokens; quality-neutral in matched-token tests, no wall-time win measured on RTX 5050 at seq-len 64 (19.4 vs 19.3 s/epoch). Incompatible with `--train-cuda-graphs` |
 | `--min-lr-ratio` | `0.1` | Final fraction of LR in cosine decay |
 | `--warmup-steps` | `100` | Warmup optimizer updates |
 | `--weight-decay` | `1e-4` | Weight decay |

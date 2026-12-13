@@ -911,8 +911,14 @@ dropout, zoneout и поведение нормализации сохранен
 Для FP16/BF16 сохранено округление PyTorch при сложении и промежуточных
 операциях backward tanh; побитовое совпадение разных бэкендов не обещается.
 
+Для ячеек CfC есть отдельное объединённое Triton-ядро (closed-form forward
+и backward первого порядка одним запуском каждое, явный выбор только для
+CfC с автоматическим откатом на Torch). На RTX 5050 Laptop оно дало ~2×
+ускорение полного шага обучения CfC против Torch-пути при той же
+эквивалентности; LTC-ячейки никогда не выбирают CfC-ядро и наоборот.
+
 Требования: CUDA, совместимый с установленным PyTorch пакет Triton и параметры
-`--gate-mode ltc`. При выборе Triton используется eager
+`--gate-mode ltc` или `--gate-mode cfc`. При выборе Triton используется eager
 recurrent step вместо `torch.compile`; перед длительным обучением сравни
 tokens/sec всей модели в обоих режимах. Проверь ядро командой
 `--selftest-triton`, затем запусти `python benchmark_triton_tail.py --batch-size 64
@@ -1032,6 +1038,8 @@ python benchmark_gpu_resources.py --probe-training-graph --output runs/gpu_resou
 | `--muon-lr` | `0.02` | Learning rate Muon |
 | `--muon-momentum` | `0.95` | Моментум Muon |
 | `--muon-ns-steps` | `5` | Итераций Ньютона–Шульца |
+| `--muon-scale` | `legacy` | Масштаб обновления Muon: `legacy` (`max(1, rows/cols)^0.5`) или `rms` (Moonlight RMS-matching, RMS обновления ≈ 0.2 для всех форм). В matched-token A/B на RTX 5050 `rms` дал val loss 2.572/2.574 против legacy 2.878/2.923 (2 сида); часть выигрыша — больший эффективный LR при фиксированном `--muon-lr`, поэтому перед принятием по умолчанию переподбирайте `--muon-lr` для каждого режима |
+| `--tbptt-warmup` | `0` | Interior-loss TBPTT: первые N позиций каждого подчанка — только forward-прогрев без loss/backward. Точная token-weighted нормализация по валидным токенам; качество нейтрально в matched-token тестах, выигрыша по времени на RTX 5050 при seq-len 64 не измерено (19.4 против 19.3 с/эпоху). Несовместим с `--train-cuda-graphs` |
 | `--min-lr-ratio` | `0.1` | Конечная доля LR в косинусном спаде |
 | `--warmup-steps` | `100` | Обновлений оптимизатора на прогрев |
 | `--weight-decay` | `1e-4` | Weight decay |
