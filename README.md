@@ -1387,8 +1387,9 @@ benchmark_innovation.py       # synthetic associative recall with parameter cont
 benchmark_memory_validation.py # ablations, overwrite/query tasks and time budgets
 benchmark_memory_language.py  # fixed-budget language comparison on supplied text
 benchmark_compute.py          # paired before/after compute schedule and A/A control
+benchmark_matched_lm.py       # matched-parameter/token language-model comparison
 .github/workflows/
-└── tests.yml                 # CPU test workflow
+└── tests.yml                 # CPU matrix + self-hosted CUDA test workflow
 ```
 
 Run all commands from the repository root. The optional dependencies
@@ -1413,6 +1414,14 @@ missing package never breaks unrelated parts of the program.
 python -m unittest discover -s tests -v
 python benchmark_gpu.py --device both --cases train_realistic16 generate128 --precisions fp32 --threads 1 --warmup 3 --repeats 7 --output runs/benchmark_torch.json
 ```
+
+### Reproducing results
+
+Exact commands for the full CPU/GPU test suite, the standalone
+`tests/check_triton_mixed.py` audit, the matched language-model benchmark
+(`benchmark_matched_lm.py --data PATH --params-target N --tokens N --seed S
+--output runs/matched_lm.json`), environment capture, and the public results
+table are in [CONTRIBUTING](CONTRIBUTING.md#reproducing-results).
 
 ### Training graph follow-up: 21 October 2026
 

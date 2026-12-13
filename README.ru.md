@@ -1396,8 +1396,9 @@ benchmark_gpu.py              # синхронизированные CPU/CUDA/Tr
 benchmark_cuda_graphs.py      # парные замеры полной генерации eager/CUDA Graphs
 benchmark_training_graphs.py  # парные обновления с TBPTT, AMP, маской loss и EMA
 benchmark_triton_tail.py       # отдельный LTC tail forward/backward
+benchmark_matched_lm.py       # сравнение языковых моделей при равных параметрах/токенах
 .github/workflows/
-└── tests.yml                 # запуск тестов на CPU
+└── tests.yml                 # матрица CPU-тестов + CUDA-тесты на self-hosted runner
 ```
 
 Все команды запускаются из корня репозитория. Необязательные зависимости
@@ -1422,6 +1423,15 @@ benchmark_triton_tail.py       # отдельный LTC tail forward/backward
 python -m unittest discover -s tests -v
 python benchmark_gpu.py --device both --cases train_realistic16 generate128 --precisions fp32 --threads 1 --warmup 3 --repeats 7 --output runs/benchmark_torch.json
 ```
+
+### Воспроизведение результатов
+
+Точные команды для полного набора тестов на CPU/GPU, отдельной проверки
+`tests/check_triton_mixed.py`, бенчмарка языковых моделей с равными
+параметрами/токенами (`benchmark_matched_lm.py --data PATH --params-target N
+--tokens N --seed S --output runs/matched_lm.json`), фиксации окружения и
+публичной таблицы результатов приведены в
+[CONTRIBUTING](CONTRIBUTING.md#reproducing-results).
 
 ### Проверка графов обучения: 21 октября 2026
 

@@ -56,6 +56,9 @@ module layout:
   regularized optimizer steps with RMSNorm/checkpointing.
 - `tests/check_triton_mixed.py`: standalone 18-case Triton correctness checker
   for mixed dtypes and full-model gradients; run separately from test discovery.
+- `benchmark_matched_lm.py`: matched-parameter/token language-model comparison
+  (intended CLI: `--data`, `--params-target`, `--tokens`, `--seed`, `--output`);
+  see [Reproducing results](#reproducing-results).
 - `benchmark_model.py`: CPU training/backward, generation and KD microbenchmarks.
 - `benchmark_gpu.py`: synchronized CPU/CUDA training and generation comparisons.
 - `benchmark_compute.py`: adjacent alternating pairs against the previous
@@ -332,6 +335,75 @@ declared tolerances and metrics to JSON. Run GPU checks sequentially. The tail
 microbenchmark measures only the LTC update kernel; use `benchmark_gpu.py` for
 model-level claims. `benchmark_model.py` training timings exclude the optimizer
 and have a different scope from `benchmark_gpu.py`.
+
+### Reproducing results
+
+Run every command from the repository root. Use a fresh, task-specific output
+directory (for example under the ignored `runs/` folder) and keep compiler
+caches inside the workspace. Report passes, skips, environment and scope;
+GPU skips do not establish GPU correctness.
+
+**(a) Full test suite.** The same discovery command runs CPU and CUDA checks;
+CUDA/Triton tests skip when their prerequisites are unavailable, so report
+skips alongside passes. On a CPU-only install the GPU classes skip (expected);
+on a CUDA install they must run with zero skips.
+
+```powershell
+# Environment capture (see (d) below) before comparing results:
+python -c "import sys, torch; print(sys.executable); print(torch.__version__, torch.version.cuda); print('CUDA:', torch.cuda.is_available())"
+$env:PYTHONDONTWRITEBYTECODE='1'
+$env:OMP_NUM_THREADS='1'
+$env:MKL_NUM_THREADS='1'
+$env:TRITON_CACHE_DIR=Join-Path (Get-Location) 'runs/agent_checks/cache/triton'
+$env:TORCHINDUCTOR_CACHE_DIR=Join-Path (Get-Location) 'runs/agent_checks/cache/inductor'
+python -m unittest discover -s tests -v
+```
+
+CI (`.github/workflows/tests.yml`) runs the CPU suite on a 3.10/3.11/3.12
+matrix and, on a self-hosted runner labelled `cuda`, the GPU classes plus the
+standalone checker below, failing on any reported skip. See the comments in
+that workflow for how to provision the runner.
+
+**(b) Triton mixed-dtype correctness audit.** This standalone checker is not
+part of unittest discovery. It requires CUDA, Triton and BF16 support and
+exits nonzero instead of skipping when they are missing.
+
+```powershell
+python tests/check_triton_mixed.py --output runs/triton_correctness.json
+```
+
+**(c) Matched language-model benchmark.** `benchmark_matched_lm.py` compares
+configurations at a matched parameter target and matched token budget. Its
+intended CLI is:
+
+```powershell
+python benchmark_matched_lm.py --data PATH --params-target 5000000 --tokens 10000000 --seed 0 --output runs/matched_lm.json
+```
+
+Repeat with several `--seed` values and disclose unequal parameter, token or
+time budgets. Select checkpoints on validation data before evaluating a
+separate test split; never use the test split for checkpoint selection or
+early stopping.
+
+**(d) Environment capture.** Record the interpreter, PyTorch/CUDA build and
+GPU before quoting any number:
+
+```powershell
+python -c "import sys, torch; print(sys.executable); print(torch.__version__, torch.version.cuda); print('CUDA:', torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'no CUDA device')"
+```
+
+**(e) Where to record results.** Public results belong in the table below in
+this file, with their conditions (date, commit, corpus, parameters, tokens,
+seeds, hardware). The ignored `docs/` folder is private working research and
+must not be the only record of a public claim; raw logs, datasets and
+checkpoints stay out of Git.
+
+#### Public results
+
+| Date | Commit | Corpus | Params | Tokens | Seeds | Val loss | Test loss | Hardware |
+| --- | --- | --- | ---: | ---: | --- | ---: | ---: | --- |
+|  |  |  |  |  |  |  |  |  |
+|  |  |  |  |  |  |  |  |  |
 
 ### Training CUDA Graph integration: 21 October 2026
 
