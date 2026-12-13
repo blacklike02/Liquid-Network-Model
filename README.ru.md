@@ -2,6 +2,8 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
+[![Tests](https://github.com/blacklike02/Liquid-Network-Model/actions/workflows/tests.yml/badge.svg)](https://github.com/blacklike02/Liquid-Network-Model/actions/workflows/tests.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](requirements.txt) [![PyTorch >=2.6](https://img.shields.io/badge/PyTorch-%3E%3D2.6-orange.svg)](requirements.txt)
+
 **Echo (Эхо)** — первая модель планируемого семейства **Pantheon**.
 [План названий](NAMING.md) сохраняет будущую иерархию и правила версий.
 
@@ -18,6 +20,11 @@ Time-Constant и Closed-form Continuous-time) на PyTorch. Код органи�
 линейную по длине последовательности.
 
 > Текущая версия: **v3.8**. История изменений — в конце документа.
+
+> **Статус проекта:** экспериментальный исследовательский код. Предобученные
+> веса в репозитории не публикуются, датасеты и чекпоинты не входят в поставку.
+> Приведённые результаты — малого масштаба или синтетические, если в разделе
+> не указано иное; см. [Тесты и результаты измерений](#тесты-и-результаты-измерений).
 
 ## Содержание
 
@@ -107,7 +114,7 @@ Time-Constant и Closed-form Continuous-time) на PyTorch. Код органи�
 **Обязательно**
 
 - Python **3.10+**
-- `torch` **>=2.4, <3** (нужны нативный `F.rms_norm` и текущий autocast API)
+- `torch` **>=2.6, <3** (нужны нативный `F.rms_norm`, текущий autocast API и безопасная загрузка чекпоинтов через `weights_only`)
 - `numpy`
 
 **Необязательно**
@@ -126,7 +133,7 @@ python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 
 # Установи PyTorch по инструкции на pytorch.org для своей версии CUDA
-pip install "torch>=2.4,<3" numpy
+pip install "torch>=2.6,<3" numpy
 
 # Рекомендуемый минимум для реальной работы
 pip install tokenizers pandas pyarrow charset-normalizer
@@ -364,6 +371,17 @@ Readout (Linear или MLP-голова; веса можно привязать 
   │
   ▼
 logits (vocab_size)
+```
+
+```mermaid
+flowchart TD
+    tokens["Token IDs"] --> emb["Embedding + LockedDropout"]
+    emb --> conv["Causal depthwise conv k=5 (optional)"]
+    conv --> stack["Liquid stack × recurrent_passes<br/>LTC / CfC cells + RMSNorm"]
+    stack --> mem["Compact ChunkMemory (optional)"]
+    mem --> ffn["FFN (final pass only)"]
+    ffn --> readout["RMSNorm + readout (tied or MLP head)"]
+    readout --> logits["Logits"]
 ```
 
 Время обрабатывается в цикле Python: состояние каждого слоя обновляется по
@@ -1716,3 +1734,7 @@ EOS; частоты и мощность GPU не фиксировались. В�
 Это исследовательский/учебный проект. Он не является точным
 воспроизведением какой-либо одной из процитированных статей; он объединяет их
 идеи с упрощениями, описанными выше.
+
+Файлы проекта: [CONTRIBUTING](CONTRIBUTING.md) · [NAMING](NAMING.md) ·
+[LICENSE](LICENSE) · [AGENTS](AGENTS.md) ·
+[Пример unattended-обучения](examples/unattended_training.json)

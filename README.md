@@ -2,6 +2,8 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
+[![Tests](https://github.com/blacklike02/Liquid-Network-Model/actions/workflows/tests.yml/badge.svg)](https://github.com/blacklike02/Liquid-Network-Model/actions/workflows/tests.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](requirements.txt) [![PyTorch >=2.6](https://img.shields.io/badge/PyTorch-%3E%3D2.6-orange.svg)](requirements.txt)
+
 **Echo** is the first model in the planned **Pantheon** family. The
 [naming plan](NAMING.md) records the future progression and version conventions.
 
@@ -18,6 +20,11 @@ hidden state evolves as a dynamical system with learnable time constants. This
 provides fixed-size memory and generation cost linear in sequence length.
 
 > Current version: **v3.8**. The change history is at the end of this document.
+
+> **Project status:** experimental research code. No pretrained weights are
+> published in this repository, and datasets/checkpoints are not bundled.
+> Reported results are small-scale or synthetic unless a section states
+> otherwise; see [Tests and measured results](#tests-and-measured-results).
 
 ## Contents
 
@@ -106,7 +113,7 @@ provides fixed-size memory and generation cost linear in sequence length.
 **Required**
 
 - Python **3.10+**
-- `torch` **>=2.4, <3** (native `F.rms_norm` and the current autocast API are required)
+- `torch` **>=2.6, <3** (native `F.rms_norm`, the current autocast API, and safe `weights_only` checkpoint loading are required)
 - `numpy`
 
 **Optional**
@@ -125,7 +132,7 @@ python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 
 # Install PyTorch according to the instructions at pytorch.org for your CUDA version
-pip install "torch>=2.4,<3" numpy
+pip install "torch>=2.6,<3" numpy
 
 # Recommended minimum for actual work
 pip install tokenizers pandas pyarrow charset-normalizer
@@ -361,6 +368,17 @@ Readout (Linear or MLP head; weights may be tied to Embedding)
   │
   ▼
 logits (vocab_size)
+```
+
+```mermaid
+flowchart TD
+    tokens["Token IDs"] --> emb["Embedding + LockedDropout"]
+    emb --> conv["Causal depthwise conv k=5 (optional)"]
+    conv --> stack["Liquid stack × recurrent_passes<br/>LTC / CfC cells + RMSNorm"]
+    stack --> mem["Compact ChunkMemory (optional)"]
+    mem --> ffn["FFN (final pass only)"]
+    ffn --> readout["RMSNorm + readout (tied or MLP head)"]
+    readout --> logits["Logits"]
 ```
 
 Time is processed in a Python loop: each layer's state is updated one token at
@@ -1700,3 +1718,7 @@ manifests and detailed local results live under the Git-ignored `runs/english_sm
 This is a research/educational project. It is not an exact reproduction of any
 one cited paper; it combines their ideas with the simplifications described
 above.
+
+Project files: [CONTRIBUTING](CONTRIBUTING.md) · [NAMING](NAMING.md) ·
+[LICENSE](LICENSE) · [AGENTS](AGENTS.md) ·
+[Unattended training example](examples/unattended_training.json)

@@ -1,0 +1,4 @@
+# Single-owner project; all paths default to the maintainer.
+* @blacklike02
+liquid_lm/ @blacklike02
+tests/ @blacklike02

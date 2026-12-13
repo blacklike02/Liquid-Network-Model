@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Duca"
+    given-names: "Radu"
+    alias: "blacklike02"
+title: "Echo: a liquid recurrent language model (LTC/CfC)"
+version: 3.8
+date-released: "2026-12-13"
+url: "https://github.com/blacklike02/Liquid-Network-Model"
+repository-code: "https://github.com/blacklike02/Liquid-Network-Model"
+license: Apache-2.0
+abstract: >-
+  Echo is an experimental autoregressive language model built on liquid
+  neural networks (Liquid Time-Constant and Closed-form Continuous-time
+  cells) in PyTorch, processing text recurrently with fixed-size memory
+  and generation cost linear in sequence length. The repository provides
+  training, generation, chat, checkpointing, and an optional Triton
+  backend for the LTC operations.
+keywords:
+  - liquid neural networks
+  - LTC
+  - CfC
+  - recurrent language model
+  - PyTorch
