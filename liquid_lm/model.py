@@ -137,6 +137,7 @@ class LiquidLanguageModel(nn.Module):
         innovation_memory_dim: int = 0,
         memory_dim: int = 0,
         recurrent_passes: int = 1,
+        chunk_scan: int = 1,
     ) -> None:
         super().__init__()
         validate_retired_architecture(ode_unfolds, ode_solver, wiring)
@@ -146,6 +147,8 @@ class LiquidLanguageModel(nn.Module):
             raise ValueError("num_layers must be >= 1")
         if isinstance(recurrent_passes, bool) or not isinstance(recurrent_passes, int) or recurrent_passes < 1:
             raise ValueError("recurrent_passes must be a positive integer")
+        if isinstance(chunk_scan, bool) or not isinstance(chunk_scan, int) or chunk_scan < 1:
+            raise ValueError("chunk_scan must be a positive integer (1 = sequential LTC)")
         if recurrent_passes > 1 and embedding_dim != hidden_size:
             raise ValueError("recurrent_passes > 1 requires embedding_dim == hidden_size")
         if ffn_mult < 0:
@@ -163,6 +166,10 @@ class LiquidLanguageModel(nn.Module):
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.recurrent_passes = recurrent_passes
+        # Chunk-frozen scan width for the training sequence forward only;
+        # 1 (default) is the exact sequential LTC. Streaming/generation
+        # (last_token_only) always stays sequential.
+        self.chunk_scan = chunk_scan
         self.recurrent_state_count = num_layers * recurrent_passes
         self.dropout_rate = dropout
         self.zoneout = zoneout
@@ -213,6 +220,7 @@ class LiquidLanguageModel(nn.Module):
                     multi_tau=multi_tau,
                     gate_mode=gate_mode,
                     norm_type=norm_type,
+                    chunk_scan=chunk_scan,
                 )
             )
         self.cells = nn.ModuleList(cells)
@@ -374,6 +382,11 @@ class LiquidLanguageModel(nn.Module):
         self.clear_cuda_graph_cache()
 
     def _can_batch_sequence(self, seq_len: int) -> bool:
+        # Chunk scan (>1) is a training-forward-only sequence path: it needs
+        # the batched sequence machinery even without --sequence-batching,
+        # but never applies to last_token_only streaming/generation.
+        if self.chunk_scan > 1 and seq_len > 1 and self.gate_mode == "ltc":
+            return True
         if not self._sequence_batching or seq_len <= 1:
             return False
         if self._step_fn is not None and self._kernel != "triton":
@@ -655,7 +668,7 @@ class LiquidLanguageModel(nn.Module):
         mix_weights = self._tau_mix_weights()
         input_projections = [cell.input_projection_weights() for cell in self.cells]
 
-        if self._can_batch_sequence(seq_len):
+        if self._can_batch_sequence(seq_len) and not last_token_only:
             features, hidden = self._forward_sequence_layers(
                 x, hidden, dt, fused, mix_weights, input_projections, last_token_only,
             )
@@ -694,6 +707,15 @@ class LiquidLanguageModel(nn.Module):
         state_count = self.recurrent_state_count
         use_ckpt = self.use_checkpoint and self.training
         has_innovation = self.innovation_memory is not None
+        # Chunk-frozen scan (training sequence forward only; forward() keeps
+        # last_token_only streaming/generation sequential). Dropout/zoneout
+        # are applied over the sequence below, mirroring LiquidCell.forward;
+        # gradient checkpointing keeps the per-token path.
+        chunk_scan = self.chunk_scan
+        use_chunk_scan = (
+            chunk_scan > 1 and self.gate_mode == "ltc" and not last_token_only
+            and not use_ckpt
+        )
         for index in range(state_count):
             layer = index % num_layers
             cell = cells[layer]
@@ -704,6 +726,25 @@ class LiquidLanguageModel(nn.Module):
             fused_w, fused_b = fused[layer]
             mix_w = mixes[layer]
             input_projection = projections[layer]
+            if use_chunk_scan:
+                # Raw states (B, T, H); apply the cell's norm/dropout/zoneout
+                # contract over the sequence, mirroring LiquidCell.forward.
+                raw = cell.forward_sequence_chunked(
+                    state, xp, tx, dt, fused_w, fused_b, mix_w, chunk_scan)
+                out_seq = cell.norm(cell.dropout(raw))
+                if self.training and cell.zoneout > 0.0:
+                    prev = torch.cat(
+                        (state.unsqueeze(1), raw[:, :-1]), dim=1)
+                    keep = torch.rand_like(out_seq) < cell.zoneout
+                    out_seq = torch.where(keep, prev, out_seq)
+                hidden[index] = raw[:, -1]
+                output = out_seq if keep_sequence else out_seq[:, -1:]
+                if do_residual[layer]:
+                    output = output + (x if keep_sequence else x[:, -1:])
+                if ffns is not None and index >= state_count - num_layers:
+                    output = ffns[layer](output)
+                x = output
+                continue
             for x_t, xp_t, tx_t in zip(_time_slices(x), _time_slices(xp), _time_slices(tx)):
                 if use_ckpt:
                     state = cp.checkpoint(
@@ -911,7 +952,7 @@ ARCH_KEYS = (
     "dropout", "zoneout", "tie_weights", "mlp_head", "residual",
     "multi_tau", "local_conv", "gate_mode",
     "memory_slots", "memory_dim",
-    "ffn_mult", "norm_type", "innovation_memory_dim", "recurrent_passes",
+    "ffn_mult", "norm_type", "innovation_memory_dim", "recurrent_passes", "chunk_scan",
 )
 
 
@@ -921,6 +962,7 @@ LEGACY_ARCH_DEFAULTS = {
     "gate_mode": "ltc",
     "memory_slots": 0, "memory_dim": 0,
     "ffn_mult": 0.0, "norm_type": "layer", "innovation_memory_dim": 0, "recurrent_passes": 1,
+    "chunk_scan": 1,
 }
 
 
@@ -966,6 +1008,7 @@ def create_model_from_config(vocab_size, config, device):
         norm_type="rms",
         innovation_memory_dim=int(_arch_value(config, "innovation_memory_dim") or 0),
         recurrent_passes=_arch_value(config, "recurrent_passes"),
+        chunk_scan=int(_arch_value(config, "chunk_scan") or 1),
     ).to(device)
 
 
@@ -1024,7 +1067,8 @@ def save_checkpoint(
         "tokenizer": tokenizer.to_config(),
         "corpus_sha256": corpus_sha256,
         "config": {**vars(args), "norm_type": base_model.norm_type,
-                   "recurrent_passes": base_model.recurrent_passes}
+                   "recurrent_passes": base_model.recurrent_passes,
+                   "chunk_scan": base_model.chunk_scan}
                   if isinstance(base_model, LiquidLanguageModel) else dict(vars(args)),
     }
     # Replace only after a complete write, so an interrupted/failed save keeps

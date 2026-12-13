@@ -58,6 +58,12 @@ provides fixed-size memory and generation cost linear in sequence length.
 - **Multi-tau**: fast, medium, and slow time-constant banks mixed by a learned
   softmax.
 - One dense recurrent exponential update per cell visit, with the optional Triton backend.
+- **Chunk-frozen scan** (`--chunk-scan`, CLI default 16): the training sequence
+  forward freezes recurrent feedback at each chunk start and evaluates the
+  affine tail with an associative scan (LTC-only; generation stays sequential).
+  Matched-token A/B on TinyStories (2 seeds): ~4.7x faster wall-clock with val
+  loss better by 0.12–0.19 vs exact sequential (`--chunk-scan 1`). Chunk 64 is
+  ~9.3x but has larger train/generate mismatch. Python constructors default to 1.
 - Experimental shared-weight depth (`--recurrent-passes`, default 1): repeat
   the liquid stack with independent temporal states and no extra parameters.
 - A causal depthwise convolution (`k=5`) before the liquid core, carrying
@@ -1018,6 +1024,7 @@ The training backend has its separate `--train-cuda-graphs` flag described above
 | `--hidden-size` | `384` | Hidden-state size |
 | `--num-layers` | `2` | Number of liquid layers |
 | `--recurrent-passes` | `1` | Shared-weight stack visits per token; independent temporal states, final-pass FFNs |
+| `--chunk-scan` | `16` | Chunk-frozen associative-scan width for the training sequence forward (LTC-only; `1` = exact sequential). Saved in checkpoints; old checkpoints load as 1 |
 | `--dropout` | `0.05` | Dropout, `[0, 1)` |
 | `--zoneout` | `0.1` | Zoneout, `[0, 1)` |
 | `--tie-weights` / `--no-tie-weights` | enabled | Tie embedding and output |

@@ -607,12 +607,45 @@ def validate_retired_architecture(ode_unfolds=1, ode_solver="euler", wiring="den
                              "Use the earlier repository revision for this checkpoint.")
 
 
+def _affine_scan(a: torch.Tensor, b: torch.Tensor, h0: torch.Tensor) -> torch.Tensor:
+    """Inclusive scan of h_t = a_t * h_{t-1} + b_t over dim 1 (Hillis-Steele).
+
+    a, b: (B, T, H); h0: (B, H). Returns (B, T, H). Pair composition
+    (a2, b2) ∘ (a1, b1) = (a2*a1, a2*b1 + b2) is associative, so log2(T)
+    functional doubling steps replace the sequential loop. Updates are
+    functional (cat-based) to keep autograd exact; T=1 reduces to a*h0 + b.
+    """
+    if a.shape != b.shape or a.dim() != 3:
+        raise ValueError("_affine_scan expects a, b with equal (B, T, H) shape")
+    if h0.shape != a.shape[:1] + a.shape[2:]:
+        raise ValueError("_affine_scan expects h0 with shape (B, H)")
+    A, Bv = a, b
+    offset = 1
+    while offset < a.size(1):
+        A_hi, B_hi = A[:, offset:], Bv[:, offset:]
+        A_lo, B_lo = A[:, :-offset], Bv[:, :-offset]
+        A_new = torch.cat((A[:, :offset], A_hi * A_lo), dim=1)
+        B_new = torch.cat((Bv[:, :offset], A_hi * B_lo + B_hi), dim=1)
+        A, Bv = A_new, B_new
+        offset *= 2
+    return A * h0.unsqueeze(1) + Bv
+
+
 class LiquidCell(nn.Module):
     """Dense recurrent LTC exponential update or simplified closed-form CfC.
 
     The LTC candidate/time constant are evaluated once per token. Retired
     architecture arguments accept only their former baseline values so old
     baseline callers retain their exact equations and weight layout.
+
+    Research variant (opt-in, default off): ``chunk_scan > 1`` enables the
+    chunk-frozen scan in :meth:`forward_sequence_chunked` — recurrent
+    feedback (candidate/tau) is frozen at each chunk's start state while
+    per-token input projections stay exact, and the affine tail is evaluated
+    with an associative scan. For chunk_scan > 1 this is a *different model*
+    (coefficients lag by up to C-1 tokens), not an optimization of the LTC
+    equations; chunk_scan == 1 reduces exactly to the sequential _ltc_step
+    loop. Model-level wiring does not exist yet (follow-up).
     """
 
     def __init__(
@@ -628,11 +661,14 @@ class LiquidCell(nn.Module):
         ode_solver: str = "euler",
         wiring: str = "dense",
         norm_type: str = "rms",
+        chunk_scan: int = 1,
     ) -> None:
         super().__init__()
         validate_retired_architecture(ode_unfolds, ode_solver, wiring)
         if input_size < 1 or hidden_size < 1:
             raise ValueError("input_size and hidden_size must be > 0")
+        if not isinstance(chunk_scan, int) or chunk_scan < 1:
+            raise ValueError("chunk_scan must be a positive int (1 = sequential LTC)")
         if gate_mode not in ("ltc", "cfc"):
             raise ValueError(f"Неизвестный gate_mode: {gate_mode!r} (ожидался 'ltc' или 'cfc')")
 
@@ -643,6 +679,8 @@ class LiquidCell(nn.Module):
         self.gate_mode = gate_mode
         self.kernel = "torch"
         self.multi_tau = bool(multi_tau) and gate_mode == "ltc"
+        # Research variant only; 1 (default) preserves sequential LTC exactly.
+        self.chunk_scan = chunk_scan
 
         if gate_mode == "cfc":
             self.ff1_x = nn.Linear(input_size, hidden_size)
@@ -817,6 +855,82 @@ class LiquidCell(nn.Module):
         decay = torch.exp(-sub_dt / tau)
         h_new = decay * h + (1.0 - decay) * candidate
         return h_new, candidate, tau
+
+    def _ltc_coeffs_from_frozen(
+        self, h_frozen: torch.Tensor, xp: torch.Tensor, tx: torch.Tensor,
+        sub_dt: float, fused_w: torch.Tensor, fused_b: torch.Tensor,
+        mix_w: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-token (decay, candidate) with recurrent feedback frozen at h_frozen.
+
+        xp/tx are (B, T, H) input-only projections (exact per token); the
+        recurrent part fused(h_frozen) is computed once and broadcast over T.
+        Torch math only (no Triton tail): the scan path is a research variant.
+        """
+        H = self.hidden_size
+        fused = self._fused_from_h(h_frozen, fused_w, fused_b)  # (B, 2H)
+        candidate = torch.tanh(xp + fused[:, :H].unsqueeze(1))
+        tau_hidden = torch.tanh(fused[:, H:].unsqueeze(1) + tx)
+        tau_raw = self.tau_net[2](tau_hidden)
+        if self.multi_tau:
+            tau_raw = tau_raw.view(*tau_raw.shape[:-1], 3, H)
+            tau_fast = F.softplus(tau_raw[..., 0, :] - 2.0) + 0.05
+            tau_med = F.softplus(tau_raw[..., 1, :]) + 0.01
+            tau_slow = F.softplus(tau_raw[..., 2, :] + 2.0) + 0.001
+            w = F.softmax(self.tau_mix, dim=0) if mix_w is None else mix_w
+            tau = w[0] * tau_fast + w[1] * tau_med + w[2] * tau_slow
+        else:
+            tau = F.softplus(tau_raw) + self.min_tau
+        decay = torch.exp(-sub_dt / tau)
+        return decay, candidate
+
+    def forward_sequence_chunked(
+        self, h: torch.Tensor, xp: torch.Tensor, tx: torch.Tensor,
+        sub_dt: float = 1.0, fused_w: torch.Tensor | None = None,
+        fused_b: torch.Tensor | None = None,
+        mix_w: torch.Tensor | None = None, chunk_scan: int | None = None,
+    ) -> torch.Tensor:
+        """Chunk-frozen LTC over a full sequence; returns (B, T, H) raw states.
+
+        xp/tx: (B, T, H) precomputed input projections. Within each chunk of
+        length C the recurrent feedback is frozen at the chunk-start state
+        (see _ltc_coeffs_from_frozen) and the affine tail
+        h_t = decay_t*h_{t-1} + (1-decay_t)*candidate_t is evaluated with
+        _affine_scan. C == 1 reduces exactly to the sequential _ltc_step loop
+        (Torch path). For C > 1 the equations differ from LTC (frozen
+        coefficients lag by up to C-1 tokens): this is a research variant,
+        default off, LTC-only. No norm/dropout/zoneout is applied here —
+        callers own those, matching _ltc_step's raw-state contract.
+        """
+        if self.gate_mode != "ltc":
+            raise ValueError("forward_sequence_chunked is LTC-only (research variant)")
+        C = self.chunk_scan if chunk_scan is None else chunk_scan
+        if not isinstance(C, int) or C < 1:
+            raise ValueError("chunk_scan must be a positive int")
+        if xp.dim() != 3 or xp.shape != tx.shape or xp.size(-1) != self.hidden_size:
+            raise ValueError("xp/tx must both have shape (B, T, hidden_size)")
+        if h.shape != xp.shape[:1] + xp.shape[2:]:
+            raise ValueError("h must have shape (B, hidden_size)")
+        if fused_w is None or fused_b is None:
+            fused_w, fused_b = self.fused_h_weights()
+        if C == 1:
+            states = []
+            state = h
+            for t in range(xp.size(1)):
+                state, _, _ = self._ltc_step(
+                    state, xp[:, t], tx[:, t], sub_dt, fused_w, fused_b, mix_w)
+                states.append(state)
+            return torch.stack(states, dim=1)
+        chunks = []
+        state = h
+        for start in range(0, xp.size(1), C):
+            xp_c, tx_c = xp[:, start:start + C], tx[:, start:start + C]
+            decay, candidate = self._ltc_coeffs_from_frozen(
+                state, xp_c, tx_c, sub_dt, fused_w, fused_b, mix_w)
+            states_c = _affine_scan(decay, (1.0 - decay) * candidate, state)
+            chunks.append(states_c)
+            state = states_c[:, -1]
+        return torch.cat(chunks, dim=1)
 
     def _cfc_step(
         self, h: torch.Tensor, xp: torch.Tensor, tx: torch.Tensor,

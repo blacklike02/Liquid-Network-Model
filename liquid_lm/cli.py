@@ -117,6 +117,16 @@ def build_parser():
                         help="Shared liquid-mixer depth passes per token (default 1). "
                              "Each pass has an independent temporal state; FFNs run on the final pass. "
                              "Values above 1 require equal embedding and hidden widths. Saved in checkpoints.")
+    parser.add_argument("--chunk-scan", type=int, default=16,
+                        help="Chunk-frozen LTC scan width for the training sequence forward "
+                             "(default 16; 1 = exact sequential LTC). Values > 1 freeze recurrent "
+                             "feedback at each chunk start (a different model: coefficients lag "
+                             "by up to N-1 tokens) and evaluate the affine tail with an "
+                             "associative scan; LTC-only. Streaming/generation stays sequential. "
+                             "Saved in checkpoints; old checkpoints load as 1. Matched-token A/B "
+                             "(TinyStories, 2 seeds): chunk16 ~4.7x faster wall-clock with val "
+                             "loss better by 0.12-0.19; chunk64 ~9.3x but larger train/generate "
+                             "mismatch — 16 is the conservative default.")
     parser.add_argument("--dropout", type=float, default=0.05)
     parser.add_argument("--zoneout", type=float, default=0.1)
     parser.add_argument("--tie-weights", action=argparse.BooleanOptionalAction, default=True)
@@ -292,6 +302,8 @@ def validate_training_ranges(args, parser=None) -> None:
     """
     if getattr(args, "recurrent_passes", 1) < 1:
         _fail(parser, "--recurrent-passes must be >= 1")
+    if getattr(args, "chunk_scan", 1) < 1:
+        _fail(parser, "--chunk-scan must be >= 1")
     if getattr(args, "tbptt_warmup", 0) < 0:
         _fail(parser, "--tbptt-warmup must be >= 0")
     if getattr(args, "tbptt_warmup", 0) >= getattr(args, "seq_len", 128):

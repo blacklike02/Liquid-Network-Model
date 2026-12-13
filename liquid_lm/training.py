@@ -881,6 +881,7 @@ def _run_training(args, device, resources):
         norm_type=args.norm_type,
         innovation_memory_dim=args.innovation_memory_dim,
         recurrent_passes=args.recurrent_passes,
+        chunk_scan=getattr(args, "chunk_scan", 1),
     ).to(device)
     model.set_sequence_batching(getattr(args, "sequence_batching", False))
 
@@ -900,6 +901,7 @@ def _run_training(args, device, resources):
     print(
         f"[MODEL] emb={args.embedding_dim} | hidden={args.hidden_size} | "
         f"layers={args.num_layers} | recurrent_passes={args.recurrent_passes} | "
+        f"chunk_scan={getattr(args, 'chunk_scan', 1)} | "
         f"carry={state_carry} | gate={args.gate_mode} | "
         f"multi_tau={args.multi_tau if args.gate_mode == 'ltc' else False} | "
         f"memory_slots={args.memory_slots} | memory_dim={args.memory_dim} | "
@@ -1486,6 +1488,7 @@ def _run_training(args, device, resources):
         "memory_dim": args.memory_dim,
         "innovation_memory_dim": args.innovation_memory_dim,
         "recurrent_passes": args.recurrent_passes,
+        "chunk_scan": getattr(args, "chunk_scan", 1),
         "best_epoch": best_payload["epoch"],
         "train_loss": best_payload["train_loss"],
         "val_loss": best_payload["val_loss"],
