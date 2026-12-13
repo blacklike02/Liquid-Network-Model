@@ -743,6 +743,17 @@ take seconds; include it in the run budget. Capture failure restores RNG and
 stream before eager fallback; replay failures propagate. Capture/replay counts,
 time and any fallback reason appear in logs and managed final progress.
 
+Combined with the chunk-frozen scan (`--chunk-scan 16` default) the two
+optimizations multiply: matched A/B on TinyStories (hidden 512, batch 8,
+seq 128, RTX 5050) measured chunk16+graphs at 32.9x epoch-time vs exact
+sequential eager (37,860 tok/s steady-state epoch), with bit-identical
+losses and lower reserved VRAM than sequential graphs (1.25 GB vs 2.82 GB).
+Capture needs VRAM headroom: at batch 16/seq 256 on an 8 GB card capture
+fails OOM and falls back to eager — reduce batch/seq or disable graphs
+for large configs. Prior art (Megatron-LM Mamba layer graphs, MLPerf
+RNN-T) captures training graphs without a chunkwise scan reformulation;
+the scan-inside-training-graphs pairing for liquid LTC appears novel.
+
 ```powershell
 python benchmark_training_graphs.py --state-carry 4 --grad-accumulation 2 --pairs 9 --output runs/training_graphs/paired.json
 ```

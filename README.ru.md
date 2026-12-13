@@ -755,6 +755,17 @@ stream восстанавливаются перед eager fallback; ошибк�
 Счётчики захватов/replay, время и причина fallback доступны в логах и итоговом
 progress автономного задания.
 
+В сочетании с chunk-frozen scan (`--chunk-scan 16` по умолчанию) обе
+оптимизации перемножаются: matched A/B на TinyStories (hidden 512, batch 8,
+seq 128, RTX 5050) дал chunk16+graphs в 32.9× по времени эпохи против точного
+последовательного eager (37,860 tok/s в установившейся эпохе) при бит-идентичных
+loss и меньшем резерве VRAM, чем у последовательных графов (1.25 GB против
+2.82 GB). Для захвата нужен запас VRAM: при batch 16/seq 256 на карте 8 GB
+захват падает по OOM и происходит откат в eager — уменьшай batch/seq или
+отключай графы для больших конфигов. Prior art (Megatron-LM с графами слоёв
+Mamba, MLPerf RNN-T) захватывает обучающие графы без chunkwise-переформулировки
+скана; пара «скан внутри обучающих графов» для liquid LTC выглядит новой.
+
 ```powershell
 python benchmark_training_graphs.py --state-carry 4 --grad-accumulation 2 --pairs 9 --output runs/training_graphs/paired.json
 ```
