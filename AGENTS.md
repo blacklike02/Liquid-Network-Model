@@ -77,6 +77,20 @@ relevant parts of `CONTRIBUTING.md` before changing behavior.
   checkpoint tensor meanings stable. Integrate architecture fields through
   `ARCH_KEYS`, defaults, CLI, training and save/load paths where applicable.
   Reject unsupported semantics instead of silently loading different equations.
+- Resume is fail-fast: schedule-defining arguments are checked against the
+  checkpoint's schedule fingerprint (total `--epochs` deliberately excluded,
+  so extending training on resume stays legitimate), optimizer/scheduler/
+  scaler state must load atomically, and a corpus whose SHA-256 differs from
+  the checkpoint (including a missing hash) is rejected unless
+  `--resume-allow-corpus-change` is passed explicitly. Never silently continue
+  with fresh optimizer state under restored epoch/step counters.
+- Greedy decoding is `temperature=0` (argmax, no sampling); `top_p` must be in
+  `(0, 1]` and `repetition_penalty` must be `>= 1` (`1.0` disables it).
+  `--chat-history-chars` must be `>= 1` and `--seed` must be in
+  `[0, 2**32 - 1]`.
+- A held-out test split, when evaluated via `--eval-test-split`, is
+  post-training only: never use it for checkpoint selection, early stopping,
+  or any training decision. Select checkpoints on validation data first.
 - The existing Triton path accelerates LTC operations and supports first-order
   training gradients. CfC uses the Torch path. Do not assume a custom kernel is
   faster: compare outputs, gradients and synchronized full-model timings.

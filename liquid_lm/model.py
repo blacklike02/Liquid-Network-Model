@@ -519,11 +519,21 @@ class LiquidLanguageModel(nn.Module):
         hidden = list(hidden)
         do_residual = self._do_residual
         use_ckpt = self.use_checkpoint and self.training
+        # Hoist loop invariants: nn.Module.__getattr__ on submodule containers
+        # (cells/ffns) is measurably hot in the per-token loop (cProfile).
+        cells = self.cells
+        ffns = self.ffns
+        num_layers = self.num_layers
+        state_count = self.recurrent_state_count
+        ffn_start = state_count - num_layers
+        innovation = self.innovation_memory
 
-        for state_index in range(self.recurrent_state_count):
-            i = state_index % self.num_layers
-            cell = self.cells[i]
+        for state_index in range(state_count):
+            i = state_index % num_layers
+            cell = cells[i]
             w, b = fused[i]
+            mix_w = mix_weights[i] if mix_weights is not None else None
+            input_projection = input_projections[i] if input_projections is not None else None
             if use_ckpt:
                 h_new = cp.checkpoint(
                     cell,
@@ -533,19 +543,19 @@ class LiquidLanguageModel(nn.Module):
                     tx=tx_t if state_index == 0 else None,
                     fused_w=w,
                     fused_b=b,
-                    mix_w=mix_weights[i] if mix_weights is not None else None,
-                    input_projection=input_projections[i] if input_projections is not None else None,
+                    mix_w=mix_w,
+                    input_projection=input_projection,
                     use_reentrant=False,
                 )
             else:
                 if state_index == 0:
                     h_new = cell(hidden[state_index], x_t, dt=dt, xp=xp_t, tx=tx_t, fused_w=w, fused_b=b,
-                                 mix_w=mix_weights[i] if mix_weights is not None else None,
-                                 input_projection=input_projections[i] if input_projections is not None else None)
+                                 mix_w=mix_w,
+                                 input_projection=input_projection)
                 else:
                     h_new = cell(hidden[state_index], x_t, dt=dt, fused_w=w, fused_b=b,
-                                 mix_w=mix_weights[i] if mix_weights is not None else None,
-                                 input_projection=input_projections[i] if input_projections is not None else None)
+                                 mix_w=mix_w,
+                                 input_projection=input_projection)
 
             hidden[state_index] = h_new
             if do_residual[i]:
@@ -553,12 +563,12 @@ class LiquidLanguageModel(nn.Module):
             else:
                 x_t = h_new
             # Repeat the liquid mixers; execute each FFN on the final pass.
-            if self.ffns is not None and state_index >= self.recurrent_state_count - self.num_layers:
-                x_t = self.ffns[i](x_t)
+            if ffns is not None and state_index >= ffn_start:
+                x_t = ffns[i](x_t)
 
-        if self.innovation_memory is not None:
-            x_t, hidden[self.recurrent_state_count] = self.innovation_memory(
-                x_t, hidden[self.recurrent_state_count], dt=dt,
+        if innovation is not None:
+            x_t, hidden[state_count] = innovation(
+                x_t, hidden[state_count], dt=dt,
             )
         # Final normalization has no recurrent-state dependency. Batch it after
         # stacking time, or normalize only the final token during prompt prefill.
@@ -676,34 +686,44 @@ class LiquidLanguageModel(nn.Module):
         layer, so their sequence dimension can be evaluated in parallel.
         """
         hidden = list(hidden)
-        for index in range(self.recurrent_state_count):
-            layer = index % self.num_layers
-            cell = self.cells[layer]
+        cells = self.cells
+        ffns = self.ffns
+        do_residual = self._do_residual
+        num_layers = self.num_layers
+        state_count = self.recurrent_state_count
+        use_ckpt = self.use_checkpoint and self.training
+        has_innovation = self.innovation_memory is not None
+        for index in range(state_count):
+            layer = index % num_layers
+            cell = cells[layer]
             xp, tx = cell.precompute_x(x, projections[layer])
             state = hidden[index]
             outputs = []
-            keep_sequence = index + 1 < self.recurrent_state_count or not last_token_only or self.innovation_memory is not None
+            keep_sequence = index + 1 < state_count or not last_token_only or has_innovation
+            fused_w, fused_b = fused[layer]
+            mix_w = mixes[layer]
+            input_projection = projections[layer]
             for x_t, xp_t, tx_t in zip(_time_slices(x), _time_slices(xp), _time_slices(tx)):
-                if self.use_checkpoint and self.training:
+                if use_ckpt:
                     state = cp.checkpoint(
                         cell, state, x_t, dt=dt, xp=xp_t, tx=tx_t,
-                        fused_w=fused[layer][0], fused_b=fused[layer][1], mix_w=mixes[layer],
-                        input_projection=projections[layer], use_reentrant=False,
+                        fused_w=fused_w, fused_b=fused_b, mix_w=mix_w,
+                        input_projection=input_projection, use_reentrant=False,
                     )
                 else:
                     state = cell(
                         state, x_t, dt=dt, xp=xp_t, tx=tx_t,
-                        fused_w=fused[layer][0], fused_b=fused[layer][1], mix_w=mixes[layer],
-                        input_projection=projections[layer],
+                        fused_w=fused_w, fused_b=fused_b, mix_w=mix_w,
+                        input_projection=input_projection,
                     )
                 if keep_sequence:
                     outputs.append(state)
             hidden[index] = state
             output = torch.stack(outputs, dim=1) if keep_sequence else state.unsqueeze(1)
-            if self._do_residual[layer]:
+            if do_residual[layer]:
                 output = output + (x if keep_sequence else x[:, -1:])
-            if self.ffns is not None and index >= self.recurrent_state_count - self.num_layers:
-                output = self.ffns[layer](output)
+            if ffns is not None and index >= state_count - num_layers:
+                output = ffns[layer](output)
             x = output
         if self.innovation_memory is not None:
             outputs = []
@@ -1025,6 +1045,7 @@ def save_checkpoint(
 
 
 _TRUST_CHECKPOINTS = False
+_TRUSTED_CHECKPOINT_PATHS = frozenset()
 
 
 def set_trust_checkpoints(value: bool) -> None:
@@ -1033,13 +1054,27 @@ def set_trust_checkpoints(value: bool) -> None:
     _TRUST_CHECKPOINTS = bool(value)
 
 
+def set_trusted_checkpoint_paths(paths) -> None:
+    """Scope unsafe loading to explicit resolved paths (per-file trust)."""
+    global _TRUSTED_CHECKPOINT_PATHS
+    _TRUSTED_CHECKPOINT_PATHS = frozenset(
+        str(Path(p).resolve()) for p in (paths or ())
+    )
+
+
+def _checkpoint_trusted(path) -> bool:
+    if _TRUSTED_CHECKPOINT_PATHS:
+        return str(Path(path).resolve()) in _TRUSTED_CHECKPOINT_PATHS
+    return _TRUST_CHECKPOINTS
+
+
 def load_checkpoint_raw(path, device):
     if not path.exists():
         raise FileNotFoundError(f"Checkpoint не найден: {path}")
     try:
         return torch.load(path, map_location=device, weights_only=True)
     except Exception as exc:
-        if not _TRUST_CHECKPOINTS:
+        if not _checkpoint_trusted(path):
             raise RuntimeError(
                 f"Не удалось безопасно загрузить {path} (weights_only=True): {exc}\n"
                 "If the checkpoint is yours and trusted, add --trust-checkpoint "

@@ -510,6 +510,14 @@ def _assemble_corpus(
                 continue
             path = Path(root) / name
             if path.suffix.lower() in SUPPORTED_SUFFIXES and path.is_file():
+                # Reject symlinked files escaping the data directory: a
+                # planted link must not pull arbitrary outside files into
+                # the corpus. Links resolving inside data_dir stay allowed.
+                try:
+                    if not path.resolve().is_relative_to(data_dir.resolve()):
+                        continue
+                except (OSError, RuntimeError):
+                    continue
                 files.append(path)
     files.sort()
     if not files:

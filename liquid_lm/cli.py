@@ -16,6 +16,7 @@ from .model import (
     load_checkpoint_raw,
     print_checkpoint_info,
     set_trust_checkpoints,
+    set_trusted_checkpoint_paths,
 )
 from .tokenizer import _HAS_TOKENIZERS
 from .training import run_training
@@ -48,6 +49,9 @@ def build_parser():
     parser.add_argument("--min-chars", type=int, default=1000)
     parser.add_argument("--max-file-mb", type=float, default=0.0)
     parser.add_argument("--val-split", type=float, default=0.1)
+    parser.add_argument("--test-split", type=float, default=0.0,
+                        help="Held-out test fraction (0 = off). Requires --eval-test-split "
+                             "to evaluate after training; never used for checkpoint selection.")
     parser.add_argument("--tokenizer", type=str, choices=["bpe", "char"], default="bpe")
     parser.add_argument("--vocab-size", type=int, default=8000)
     parser.add_argument("--loss-mask", action=argparse.BooleanOptionalAction, default=True)
@@ -62,7 +66,12 @@ def build_parser():
                              "checkpoint value (legacy: on).")
     parser.add_argument("--trust-checkpoint", action="store_true",
                         help="Allow unsafe checkpoint loading (weights_only=False), "
-                             "if safe loading fails. Only for your own files.")
+                             "if safe loading fails. Only for your own files. "
+                             "Scoped to the checkpoint paths named on this command line "
+                             "when any are given; otherwise applies to all loads.")
+    parser.add_argument("--trust-checkpoint-path", action="append", default=[], metavar="PATH",
+                        help="Trust one specific checkpoint file for unsafe loading "
+                             "(repeatable). Takes precedence over the global flag scope.")
     parser.add_argument("--resume-allow-corpus-change", action="store_true",
                         help="With --resume: allow resuming when the corpus content differs "
                              "from the checkpoint's recorded corpus hash. Off by default; "
@@ -305,6 +314,14 @@ def validate_training_ranges(args, parser=None) -> None:
         val_split = _finite_float(args, "val_split", parser)
         if not 0.01 <= val_split <= 0.5:
             _fail(parser, "--val-split must be between 0.01 and 0.5")
+    if hasattr(args, "test_split"):
+        test_split = _finite_float(args, "test_split", parser)
+        if not 0.0 <= test_split < 1.0:
+            _fail(parser, "--test-split must satisfy 0 <= test-split < 1")
+        if hasattr(args, "val_split"):
+            val_split = _finite_float(args, "val_split", parser)
+            if val_split + test_split >= 1.0:
+                _fail(parser, "--val-split + --test-split must be < 1")
 
 
 def validate_generation_ranges(args, parser=None) -> None:
@@ -429,6 +446,15 @@ def main():
     if args.train_cuda_graphs and (args.compile or args.grad_checkpoint):
         parser.error("--train-cuda-graphs cannot combine with --compile or --grad-checkpoint")
     set_trust_checkpoints(args.trust_checkpoint)
+    _trusted_paths = list(getattr(args, "trust_checkpoint_path", []) or [])
+    if args.trust_checkpoint:
+        for _candidate in (getattr(args, "checkpoint", None),
+                           getattr(args, "last_checkpoint", None),
+                           getattr(args, "teacher_checkpoint", None)):
+            if _candidate:
+                _trusted_paths.append(_candidate)
+    if _trusted_paths:
+        set_trusted_checkpoint_paths(_trusted_paths)
 
     set_seed(args.seed)
     try:

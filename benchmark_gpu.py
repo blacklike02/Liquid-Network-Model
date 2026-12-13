@@ -21,6 +21,7 @@ import statistics
 import sys
 import time
 import traceback
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -348,7 +349,7 @@ def comparisons(cases: list[dict]) -> list[dict]:
 def write_report(path: Path, result: dict) -> None:
     result["comparisons"] = comparisons(result["cases"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
     temporary.replace(path)
 

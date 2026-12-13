@@ -286,6 +286,15 @@ PyTorch build for GPU tests. CPU-only PyTorch cannot use CUDA even when the
 driver detects a GPU. Check the selected interpreter and build before
 comparing results:
 
+Supported Python is **3.10+**; CI (`.github/workflows/tests.yml`) runs the CPU
+suite on a **3.10 / 3.11 / 3.12** matrix (`fail-fast: false`, 20-minute timeout)
+and installs `torch>=2.4,<3` plus the full `requirements.txt`, so the BPE
+(`tokenizers`) and dataset (`pandas`/`pyarrow`/`charset-normalizer`) tests run
+instead of skipping. A separate self-hosted `cuda` GPU job (Python 3.11,
+60-minute timeout, `continue-on-error: false`) runs the GPU test classes,
+fails on any reported skip, and then runs `tests/check_triton_mixed.py`. If no
+runner with the `cuda` label is available that job stays queued.
+
 ```powershell
 python -c "import sys, torch; print(sys.executable); print(torch.__version__, torch.version.cuda); print('CUDA:', torch.cuda.is_available())"
 $env:OMP_NUM_THREADS='1'
@@ -988,7 +997,12 @@ for H=384, L=2, V=8000, B16/T64 training and prompt128+32-token generation.
 3. **Resume and compatibility coverage.** Preserve old checkpoints and token
    mappings, and test interrupted versus uninterrupted training, including
    Python/NumPy/PyTorch/CUDA RNG state and early-stopping state. Add tests for
-   new failure cases or meaningful numerical invariants.
+   new failure cases or meaningful numerical invariants. Resume is fail-fast:
+   schedule-defining arguments are checked against the checkpoint's schedule
+   fingerprint (total `--epochs` excluded, so extending training stays
+   legitimate), optimizer/scheduler/scaler state must load atomically, and a
+   corpus whose SHA-256 differs from the checkpoint is rejected unless
+   `--resume-allow-corpus-change` is passed explicitly.
 4. **Other hardware and PyTorch versions.** Record OS, driver, CUDA, Triton and
    compiler versions, actual selected backend, skips and compilation cost.
    Profile the intended model and CPU thread count before optimizing it.

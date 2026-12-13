@@ -21,6 +21,7 @@ from .data import (
     SYSTEM_TAG,
     USER_TAG,
     load_texts,
+    load_texts_with_boundaries,
 )
 from .layers import chunk_memory_read, chunk_memory_reset, chunk_memory_write
 from .job_control import TrainingControl
@@ -82,6 +83,17 @@ def restore_resume_data_settings(args, saved_cfg: dict) -> None:
                 "(from checkpoint)"
             )
         args.val_split = saved_val_split
+    if "test_split" in saved_cfg:
+        saved_test_split = float(saved_cfg["test_split"])
+        if float(getattr(args, "test_split", 0.0)) != saved_test_split:
+            print(
+                f"[RESUME] test_split: {getattr(args, 'test_split', 0.0)} -> {saved_test_split} "
+                "(from checkpoint)"
+            )
+        args.test_split = saved_test_split
+    else:
+        # Old checkpoints predate the test split: resume with it off.
+        args.test_split = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -596,64 +608,50 @@ def evaluate(
     return (loss_sum / torch.clamp(token_sum, min=1.0)).item()
 
 
-def _evaluate_test_split(args, model, tokenizer, device, amp_dtype):
-    """Evaluate a held-out test split after training (never for selection).
+def _evaluate_test_split(args, model, tokenizer, device, amp_dtype, test_data=None, test_start=None, test_end=None):
+    """Evaluate the held-out test split after training (never for selection).
 
-    Defensive by design: the data/tokenizer layer may not expose a test
-    split yet. Probes, in order: ``encode_corpus_split(..., split="test")``
-    style outputs, a ``test`` attribute on the tokenizer module, and a
-    ``test_split`` attribute on ``args``. Returns ``None`` (no-op) when no
-    test split is available.
+    Primary path: ``test_data``/``test_start``/``test_end`` sliced from the
+    already-encoded corpus in ``_run_training`` (isolated generator inside
+    :func:`evaluate`). Falls back to probing ``args.test_encoded`` /
+    ``args.test_split`` for direct callers. Returns ``None`` when no test
+    split exists.
     """
-    import liquid_lm.tokenizer as _tok_mod
-
-    test_encoded = None
-    test_start = test_end = None
-    encode_split = getattr(_tok_mod, "encode_corpus_split", None)
-    if callable(encode_split):
-        for kwargs in ({"split": "test"}, {"which": "test"}, {"test": True}):
-            try:
-                result = encode_split(
-                    tokenizer, getattr(args, "test_text", ""), 0.0,
-                    getattr(args, "data_split_policy", "legacy_tokens"), **kwargs,
-                )
-            except TypeError:
-                continue
-            except Exception:
-                break
-            if isinstance(result, (tuple, list)) and len(result) >= 2:
-                test_encoded, test_start = result[0], result[1]
-                test_end = len(test_encoded)
-            break
-    if test_encoded is None:
-        candidate = getattr(_tok_mod, "test_split", None)
-        if candidate is not None:
-            test_encoded = candidate
-    if test_encoded is None:
+    seq_len = int(getattr(args, "seq_len", 128))
+    state_carry = max(1, int(getattr(args, "state_carry", 1)))
+    if test_data is not None:
+        data = test_data
+        start = 0 if test_start is None else int(test_start)
+        end = int(data.shape[0]) if test_end is None else int(test_end)
+        if end - start <= seq_len * state_carry + 2:
+            print("[TEST] Test split too small for seq_len/state_carry; skipping.")
+            return None
+        return evaluate(
+            model, data, int(getattr(args, "batch_size", 16)), seq_len, state_carry,
+            device, start, end,
+            int(getattr(args, "eval_batches", 30)), amp_dtype, seed=987654,
+        )
+    candidate = getattr(args, "test_encoded", None)
+    if candidate is None:
         candidate = getattr(args, "test_split", None)
-        if candidate is not None:
-            test_encoded = candidate
-    if test_encoded is None:
-        print("[TEST] No test split exposed by the data layer; skipping.")
+        if isinstance(candidate, (int, float)):
+            candidate = None
+    if candidate is None:
+        print("[TEST] No test split available; skipping.")
         return None
-
-    encoded_np = np.asarray(test_encoded)
+    encoded_np = np.asarray(candidate)
     if encoded_np.ndim != 1 or len(encoded_np) == 0:
         print("[TEST] Test split is empty; skipping.")
         return None
-    if test_start is None:
-        test_start, test_end = 0, len(encoded_np)
-    data = torch.from_numpy(encoded_np.astype(np.int32))
-    if device.type == "cuda":
-        data = data.to(device)
-    seq_len = int(getattr(args, "seq_len", 128))
-    state_carry = max(1, int(getattr(args, "state_carry", 1)))
     if len(encoded_np) <= seq_len * state_carry + 2:
         print("[TEST] Test split too small for seq_len/state_carry; skipping.")
         return None
+    data = torch.from_numpy(encoded_np.astype(np.int32))
+    if device.type == "cuda":
+        data = data.to(device)
     return evaluate(
         model, data, int(getattr(args, "batch_size", 16)), seq_len, state_carry,
-        device, int(test_start), int(test_end),
+        device, 0, len(encoded_np),
         int(getattr(args, "eval_batches", 30)), amp_dtype, seed=987654,
     )
 
@@ -697,11 +695,24 @@ def _run_training(args, device, resources):
     val_split = float(args.val_split)
     if not 0.01 <= val_split <= 0.5:
         raise ValueError("--val-split must be between 0.01 and 0.5")
+    test_split = float(getattr(args, "test_split", 0.0))
+    if not 0.0 <= test_split < 1.0:
+        raise ValueError("--test-split must satisfy 0 <= test-split < 1")
+    if val_split + test_split >= 1.0:
+        raise ValueError("--val-split + --test-split must be < 1")
+    args.test_split = test_split
 
-    corpus = load_texts(
-        data_dir, min_chars=args.min_chars, max_file_mb=args.max_file_mb,
-        shuffle_files=args.shuffle_files, file_headers=args.file_headers,
-    )
+    try:
+        corpus, boundaries = load_texts_with_boundaries(
+            data_dir, min_chars=args.min_chars, max_file_mb=args.max_file_mb,
+            shuffle_files=args.shuffle_files, file_headers=args.file_headers,
+        )
+    except Exception:
+        corpus = load_texts(
+            data_dir, min_chars=args.min_chars, max_file_mb=args.max_file_mb,
+            shuffle_files=args.shuffle_files, file_headers=args.file_headers,
+        )
+        boundaries = None
     corpus_sha = hashlib.sha256(corpus.encode("utf-8", errors="ignore")).hexdigest()
 
     if args.resume:
@@ -733,7 +744,7 @@ def _run_training(args, device, resources):
         if kind == "bpe" and not _HAS_TOKENIZERS:
             print("[DATA] The 'tokenizers' library is not installed — falling back to char.")
             kind = "char"
-        tok_corpus = corpus if kind == "char" else corpus[: int(len(corpus) * (1.0 - val_split))]
+        tok_corpus = corpus if kind == "char" else corpus[: int(len(corpus) * (1.0 - val_split - test_split))]
         tokenizer = build_tokenizer(tok_corpus, kind, args.vocab_size)
         args.data_split_policy = "characters_v1" if kind == "bpe" else "legacy_tokens"
         del tok_corpus
@@ -741,11 +752,25 @@ def _run_training(args, device, resources):
     vocab_size = tokenizer.vocab_size
     print(f"[DATA] Tokenizer: {tokenizer.kind} | vocab: {vocab_size}")
 
-    encoded, split = encode_corpus_split(
-        tokenizer, corpus, val_split, args.data_split_policy,
-    )
+    if test_split > 0:
+        if args.data_split_policy == "legacy_tokens":
+            raise ValueError(
+                "test_split is not supported with the legacy_tokens policy; "
+                "use characters_v1 (BPE tokenizer)."
+            )
+        encoded, split, test_len = encode_corpus_split(
+            tokenizer, corpus, val_split, args.data_split_policy,
+            test_split=test_split, boundaries=boundaries,
+        )
+    else:
+        encoded, split = encode_corpus_split(
+            tokenizer, corpus, val_split, args.data_split_policy,
+            boundaries=boundaries,
+        )
+        test_len = 0
+    val_end = len(encoded) - test_len
     print(f"[DATA] Corpus tokens: {len(encoded):,}")
-    print(f"[DATA] Split: {args.data_split_policy} | train: {split:,} | validation: {len(encoded) - split:,}")
+    print(f"[DATA] Split: {args.data_split_policy} | train: {split:,} | validation: {val_end - split:,}" + (f" | test: {test_len:,}" if test_len else ""))
     corpus_chars, corpus_tokens = len(corpus), len(encoded)
     del corpus
     state_carry = max(1, int(args.state_carry))
@@ -763,8 +788,10 @@ def _run_training(args, device, resources):
     max_span_len = args.seq_len * max_state_carry
     if split <= max_span_len + 2:
         raise ValueError("Training portion is too small.")
-    if len(encoded) - split <= max_span_len + 2:
+    if val_end - split <= max_span_len + 2:
         raise ValueError("Validation portion is too small.")
+    if test_len and test_len <= max_span_len + 2:
+        raise ValueError("Test portion is too small.")
 
     data = torch.from_numpy(encoded.astype(np.int32))
     if device.type == "cuda":
@@ -788,7 +815,7 @@ def _run_training(args, device, resources):
     val_dialogue_anchors = None
     if args.dialogue_anchor_ratio > 0.0:
         anchors_np = build_dialogue_anchors(encoded, tokenizer, max_span_len, 0, split)
-        val_anchors_np = build_dialogue_anchors(encoded, tokenizer, max_span_len, split, len(encoded))
+        val_anchors_np = build_dialogue_anchors(encoded, tokenizer, max_span_len, split, val_end)
         if len(anchors_np) > 0:
             dialogue_anchors = torch.from_numpy(anchors_np)
             if device.type == "cuda":
@@ -956,9 +983,16 @@ def _run_training(args, device, resources):
     print(f"[SYSTEM] {cuda_memory_report()}")
 
     run_name = args.run_name or Path(args.checkpoint).stem
+    # W&B config is uploaded remotely: strip free-text prompts and local
+    # paths so only hyperparameters leave the machine.
+    _wandb_config = {
+        k: v for k, v in vars(args).items()
+        if k not in ("prompt", "data", "checkpoint", "last_checkpoint",
+                     "teacher_checkpoint", "log_dir")
+    }
     train_logger = TrainLogger(
         backend=args.log_backend, run_name=run_name, logdir=args.log_dir,
-        wandb_project=args.wandb_project, config=vars(args),
+        wandb_project=args.wandb_project, config=_wandb_config,
     )
     resources.callback(train_logger.close)
 
@@ -1151,7 +1185,7 @@ def _run_training(args, device, resources):
         val_seed = 1234 + epoch
         val_loss = evaluate(
             model, data, args.batch_size, args.seq_len, epoch_state_carry,
-            device, split, corpus_tokens, args.eval_batches, amp_dtype,
+            device, split, val_end, args.eval_batches, amp_dtype,
             train_mask=train_mask, anchors=val_dialogue_anchors,
             anchor_ratio=args.dialogue_anchor_ratio, seed=val_seed,
         )
@@ -1164,7 +1198,7 @@ def _run_training(args, device, resources):
             ema.copy_to(model)
             val_loss_ema = evaluate(
                 model, data, args.batch_size, args.seq_len, epoch_state_carry,
-                device, split, corpus_tokens, args.eval_batches, amp_dtype,
+                device, split, val_end, args.eval_batches, amp_dtype,
                 train_mask=train_mask, anchors=val_dialogue_anchors,
                 anchor_ratio=args.dialogue_anchor_ratio, seed=val_seed,
             )
@@ -1268,6 +1302,8 @@ def _run_training(args, device, resources):
             managed_metrics = dict(epoch=epoch, global_step=global_step,
                 processed_tokens=processed_tokens, train_loss=train_loss,
                 validation_loss=candidate, best_validation_loss=best_val,
+                corpus_sha256=corpus_sha, data_split_policy=args.data_split_policy,
+                val_split=val_split, test_split=test_split,
                 best_checkpoint=checkpoint_path.resolve().relative_to(control.directory).as_posix()
                     if checkpoint_path.exists() else None,
                 last_checkpoint=last_checkpoint_path.resolve().relative_to(control.directory).as_posix()
@@ -1309,12 +1345,24 @@ def _run_training(args, device, resources):
 
     if control is not None:
         # Sampling/evaluation belong to explicit, separately budgeted job stages.
+        # Test evaluation is post-training only and never affects selection;
+        # in managed mode it is recorded here without generation.
+        test_loss = None
+        if getattr(args, "eval_test_split", False) and test_len:
+            test_loss = _evaluate_test_split(
+                args, model, tokenizer, device, amp_dtype,
+                test_data=data, test_start=val_end, test_end=len(data),
+            )
+            if test_loss is not None:
+                print(f"[TEST] loss={test_loss:.4f}")
+                managed_metrics["test_loss"] = test_loss
         control.update(status="stopped" if stop_reason else "completed",
                        stop_reason=stop_reason, **managed_metrics)
         return
 
     # The final preview needs one inference model, not both training models,
     # optimizer moments, EMA and a second full checkpoint on the GPU.
+    test_data = data[val_end:] if test_len else None
     del optimizer, scheduler, scaler, ema, teacher, model, base_model
     del data, train_mask, dialogue_anchors, val_dialogue_anchors
     gc.collect()  # Compiled callables can contain cycles; collect at this phase boundary.
@@ -1346,13 +1394,12 @@ def _run_training(args, device, resources):
     print(f"[SYSTEM] {cuda_memory_report()}")
 
     # Held-out test evaluation: only after training completes, only when
-    # explicitly requested, and never used for checkpoint selection. The
-    # data layer may not expose a test split yet (another agent owns it);
-    # probe defensively so this stays a no-op until it does.
+    # explicitly requested, and never used for checkpoint selection.
     test_loss = None
-    if getattr(args, "eval_test_split", False):
+    if getattr(args, "eval_test_split", False) and test_data is not None:
         test_loss = _evaluate_test_split(
             args, best_model, best_tokenizer, device, amp_dtype,
+            test_data=test_data, test_start=0, test_end=int(test_data.shape[0]),
         )
         if test_loss is not None:
             print(f"[TEST] loss={test_loss:.4f}")
@@ -1366,6 +1413,13 @@ def _run_training(args, device, resources):
         "vocab_size": best_tokenizer.vocab_size,
         "corpus_chars": corpus_chars,
         "corpus_tokens": corpus_tokens,
+        "corpus_sha256": corpus_sha,
+        "data_split_policy": args.data_split_policy,
+        "val_split": val_split,
+        "test_split": test_split,
+        "train_tokens": split,
+        "validation_tokens": val_end - split,
+        "test_tokens": test_len,
         "state_carry": state_carry,
         "long_epochs": long_epochs,
         "long_state_carry": long_state_carry,

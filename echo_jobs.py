@@ -501,6 +501,45 @@ def _pid_alive(pid):
         return True
 
 
+def _pid_identity_ok(pid, expected_names):
+    """Verify a recorded PID still belongs to an expected process image.
+
+    status.json is attacker-writable inside a job directory; killing by
+    bare PID from that file could terminate an unrelated process after
+    PID reuse or tampering. Require the live image name to match one of
+    the expected controller/wrapper images before any termination.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            import ctypes as c
+            from ctypes import wintypes as w
+            api = c.WinDLL("kernel32", use_last_error=True)
+            api.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+            api.OpenProcess.restype = w.HANDLE
+            api.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.PDWORD]
+            api.QueryFullProcessImageNameW.restype = w.BOOL
+            api.CloseHandle.argtypes = [w.HANDLE]
+            handle = api.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                size = w.DWORD(1024)
+                buf = c.create_unicode_buffer(1024)
+                if not api.QueryFullProcessImageNameW(handle, 0, buf, c.byref(size)):
+                    return False
+                image = Path(buf.value).name.lower()
+            finally:
+                api.CloseHandle(handle)
+        else:
+            image = Path(f"/proc/{pid}/comm").read_text(
+                encoding="utf-8", errors="replace").strip().lower()
+    except Exception:
+        return False
+    return image in expected_names
+
+
 def _terminate_pid(pid, force=False):
     if not _pid_alive(pid):
         return
@@ -558,16 +597,19 @@ def request_stop(directory):
     if (directory / "result.json").exists():
         return
     # Controller ignored the cooperative stop: terminate it, then its stage group.
-    if controller_pid is not None:
+    # PIDs come from a writable status.json: verify process identity first so
+    # a tampered/reused PID cannot aim termination at an unrelated process.
+    python_images = {"python.exe", "pythonw.exe", "python", "python3"}
+    if controller_pid is not None and _pid_identity_ok(controller_pid, python_images):
         _terminate_pid(controller_pid)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and _pid_alive(controller_pid):
             time.sleep(.1)
-        if _pid_alive(controller_pid):
+        if _pid_alive(controller_pid) and _pid_identity_ok(controller_pid, python_images):
             _terminate_pid(controller_pid, force=True)
-    if wrapper_pgid is not None:
+    if wrapper_pgid is not None and _pid_identity_ok(wrapper_pgid, python_images):
         _terminate_pgid(wrapper_pgid)
-    elif wrapper_pid is not None:
+    elif wrapper_pid is not None and _pid_identity_ok(wrapper_pid, python_images):
         _terminate_pid(wrapper_pid, force=True)
 
 

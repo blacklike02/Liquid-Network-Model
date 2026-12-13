@@ -105,8 +105,8 @@ provides fixed-size memory and generation cost linear in sequence length.
 
 **Required**
 
-- Python **3.9+**
-- `torch` **2.4+** (native `F.rms_norm` and the current autocast API are required)
+- Python **3.10+**
+- `torch` **>=2.4, <3** (native `F.rms_norm` and the current autocast API are required)
 - `numpy`
 
 **Optional**
@@ -125,7 +125,7 @@ python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 
 # Install PyTorch according to the instructions at pytorch.org for your CUDA version
-pip install torch numpy
+pip install "torch>=2.4,<3" numpy
 
 # Recommended minimum for actual work
 pip install tokenizers pandas pyarrow charset-normalizer
@@ -300,6 +300,9 @@ Role mapping: `user`, `human` → `<|user|>`; `assistant`, `gpt`, `bot`, `model`
   old checkpoints without this field retains the original token-count boundary.
   The split can still cut a document or dialogue; record-level separation and
   near-duplicate removal are not implemented.
+- `--eval-test-split` additionally evaluates a held-out test split after
+  training and reports it. The test split is never used for checkpoint
+  selection, early stopping, or any training decision.
 
 ## Tokenizers
 
@@ -790,13 +793,15 @@ all prompt tokens still pass through the recurrent layers. The regular training
 
 | Parameter | Effect |
 |---|---|
-| `--temperature` | Lower is more predictable; higher is more diverse |
+| `--temperature` | Lower is more predictable; higher is more diverse (`0` = greedy decoding) |
 | `--top-k` | Keep the k most probable tokens (0 disables it) |
-| `--top-p` | Nucleus sampling: smallest set with cumulative probability ≥ p |
-| `--repetition-penalty` | Values > 1 reduce probability of recent tokens |
+| `--top-p` | Nucleus sampling: smallest set with cumulative probability ≥ p (must be in `(0, 1]`) |
+| `--repetition-penalty` | Values > 1 reduce probability of recent tokens (must be ≥ 1; `1.0` disables it) |
 | `--repetition-window` | Number of recent tokens considered |
 
-Special role tokens are not printed during decoding.
+Generation stops at stop tokens (`<|end|>`, and `<|user|>` in chat modes) before
+they are emitted; any other special tokens the model produces are decoded
+literally.
 
 ### One-shot dialogue response
 
@@ -945,9 +950,11 @@ The training backend has its separate `--train-cuda-graphs` flag described above
 | `--generate-only` | — | Generate from a checkpoint only |
 | `--chat` | — | One dialogue-format response (enables generation) |
 | `--chat-repl` | — | Interactive chat (enables generation) |
-| `--chat-history-chars` | `4000` | Maximum REPL history length |
+| `--chat-history-chars` | `4000` | Maximum REPL history length (≥ 1) |
 | `--info` | — | Show checkpoint information and exit |
 | `--resume` | — | Continue from `--last-checkpoint` |
+| `--resume-allow-corpus-change` | — | With `--resume`: allow a corpus that differs from the checkpoint hash |
+| `--eval-test-split` | — | After training, also evaluate on the held-out test split (never used for selection) |
 | `--selftest-triton` | — | Test the Triton kernel and exit |
 | `--trust-checkpoint` | — | Allow unsafe loading (`weights_only=False`) |
 
@@ -1055,12 +1062,12 @@ The training backend has its separate `--train-cuda-graphs` flag described above
 |---|---|---|
 | `--prompt` | `Neural network` | Initial text / question |
 | `--generate` | `800` | Maximum new tokens |
-| `--temperature` | `0.85` | Temperature |
+| `--temperature` | `0.85` | Temperature (`0` = greedy decoding) |
 | `--top-k` | `40` | Top-k |
-| `--top-p` | `0.95` | Top-p |
-| `--repetition-penalty` | `1.05` | Repetition penalty |
+| `--top-p` | `0.95` | Top-p (in `(0, 1]`) |
+| `--repetition-penalty` | `1.05` | Repetition penalty (≥ 1; `1.0` disables it) |
 | `--repetition-window` | `128` | Penalty window |
-| `--seed` | `1` | Seed |
+| `--seed` | `1` | Seed (`0` to `4294967295`) |
 
 ## Ready-to-use recipes
 
@@ -1157,7 +1164,9 @@ otherwise the train/validation split would shift. Architecture parameters
 (`embedding_dim`, `hidden_size`, `gate_mode`, `memory_dim`, `memory_slots`, and
 others) also come from the checkpoint. Differences from the command line are
 printed as `[RESUME] … (from checkpoint)`. The tokenizer is restored rather
-than retrained. A changed corpus produces a warning.
+than retrained. A corpus whose SHA-256 differs from the checkpoint (including
+a checkpoint without a recorded hash) is rejected; pass
+`--resume-allow-corpus-change` to override explicitly.
 The validation fraction and split policy are also restored from the checkpoint.
 Checkpoints are loaded on CPU before copying required tensors to the selected
 device. Generation/chat discard optimizer and EMA state and release checkpoint
@@ -1166,8 +1175,14 @@ weight copies after loading the model.
 `--epochs` is the **total** epoch count: to train a model that already ran for
 20 epochs for 40 more, specify `--epochs 60`.
 
-If optimizer or scheduler state is incompatible (for example, because
-`--optimizer` changed), fresh state is used and reported.
+Resume is fail-fast: schedule-defining arguments (`lr`, `optimizer`,
+`steps_per_epoch`, `grad_accumulation`, `warmup_steps`, `min_lr_ratio`,
+`stage_lr_ratio`, `muon_lr`, `weight_decay`) are checked against the
+checkpoint's schedule fingerprint, and optimizer/scheduler/scaler state must
+load atomically — a mismatch is rejected instead of silently continuing with
+fresh state. Total `--epochs` is deliberately excluded from the fingerprint,
+so extending training on resume remains legitimate. Checkpoints without a
+stored fingerprint are accepted (the scheduler state itself must still load).
 
 ### Safe loading
 

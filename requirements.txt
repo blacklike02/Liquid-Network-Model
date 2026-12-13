@@ -1,18 +1,20 @@
-# Liquid LM — dependencies. Python 3.9+.
+# Liquid LM — dependencies. Python 3.10+.
 #
 # For GPU training, install PyTorch first using the command from
 # https://pytorch.org for your CUDA version, then run:
 #     pip install -r requirements.txt
 
 # --- Required ---
-torch>=2.4
-numpy
+# torch>=2.6: weights_only unpickler fixes (CVE-2025-32434) are required
+# for safe checkpoint loading; older floors allow bypassable versions.
+torch>=2.6,<3
+numpy>=1.26,<3
 
 # --- Recommended for real work ---
-tokenizers          # BPE tokenizer (without it the program falls back to char)
-pandas              # .csv / .tsv / .parquet as tables
-pyarrow             # .parquet support for pandas
-charset-normalizer  # accurate text-file encoding detection
+tokenizers>=0.15,<1  # BPE tokenizer (without it the program falls back to char)
+pandas>=2.0,<4       # .csv / .tsv / .parquet as tables
+pyarrow>=14,<30      # .parquet support for pandas
+charset-normalizer>=3,<5  # accurate text-file encoding detection
 
 # --- Optional (uncomment if needed) ---
 # tensorboard       # --log-backend tensorboard
