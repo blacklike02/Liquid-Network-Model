@@ -307,7 +307,9 @@ def validate_training_ranges(args, parser=None) -> None:
     if getattr(args, "tbptt_warmup", 0) < 0:
         _fail(parser, "--tbptt-warmup must be >= 0")
     if getattr(args, "tbptt_warmup", 0) >= getattr(args, "seq_len", 128):
-        _fail(parser, "--tbptt-warmup must be < --seq-len")
+        _fail(parser, "--tbptt-warmup must be < --seq-len (every subchunk needs supervised positions)")
+    if getattr(args, "tbptt_warmup", 0) > 0 and getattr(args, "train_cuda_graphs", False):
+        _fail(parser, "--tbptt-warmup is incompatible with --train-cuda-graphs")
     if not math.isfinite(args.kd_alpha) or not 0.0 <= args.kd_alpha <= 1.0:
         _fail(parser, "--kd-alpha must be between 0 and 1")
     if not math.isfinite(args.kd_temperature) or args.kd_temperature <= 0.0:
@@ -528,12 +530,6 @@ def main():
         parser.error("--seq-len must be >= 8")
     if args.state_carry < 1:
         parser.error("--state-carry must be >= 1")
-    if getattr(args, "tbptt_warmup", 0) < 0:
-        parser.error("--tbptt-warmup must be >= 0")
-    if getattr(args, "tbptt_warmup", 0) >= args.seq_len:
-        parser.error("--tbptt-warmup must be < --seq-len (every subchunk needs supervised positions)")
-    if getattr(args, "tbptt_warmup", 0) > 0 and getattr(args, "train_cuda_graphs", False):
-        parser.error("--tbptt-warmup is incompatible with --train-cuda-graphs")
     if args.long_epochs < 0:
         parser.error("--long-epochs must be >= 0")
     if args.long_epochs > 0 and args.long_state_carry < 1:

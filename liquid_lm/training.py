@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import tempfile
 import time
 import gc
 from contextlib import ExitStack
@@ -24,6 +26,7 @@ from .data import (
     load_texts_with_boundaries,
 )
 from .layers import chunk_memory_read, chunk_memory_reset, chunk_memory_write
+from .inference import _memory_chunk_size
 from .job_control import TrainingControl
 from .model import (
     ARCH_KEYS,
@@ -184,9 +187,6 @@ def _patch_checkpoint_payload(path, updates: dict) -> None:
     same write-temp-then-replace discipline so a failed patch never
     corrupts the checkpoint ``save_checkpoint`` just wrote.
     """
-    import os
-    import tempfile
-
     path = Path(path)
     payload = load_checkpoint_raw(path, torch.device("cpu"))
     payload.update(updates)
@@ -416,7 +416,7 @@ def validate_distillation_tokenizers(student_tokenizer, teacher_tokenizer) -> No
 
 def kd_loss_full(student_logits, teacher_logits, temperature):
     """Per-token KL(teacher || student) over the full vocabulary, both softened
-    by `temperature`. Inputs (N, V) -> output (N,). (Pre-v3.7 behaviour.)"""
+    by `temperature`. Inputs (N, V) -> output (N,)."""
     log_ps = F.log_softmax(student_logits.float() / temperature, dim=-1)
     pt = F.softmax(teacher_logits.float() / temperature, dim=-1)
     return F.kl_div(log_ps, pt, reduction="none", log_target=False).sum(dim=-1)
@@ -626,47 +626,24 @@ def evaluate(
 def _evaluate_test_split(args, model, tokenizer, device, amp_dtype, test_data=None, test_start=None, test_end=None):
     """Evaluate the held-out test split after training (never for selection).
 
-    Primary path: ``test_data``/``test_start``/``test_end`` sliced from the
+    ``test_data``/``test_start``/``test_end`` are sliced from the
     already-encoded corpus in ``_run_training`` (isolated generator inside
-    :func:`evaluate`). Falls back to probing ``args.test_encoded`` /
-    ``args.test_split`` for direct callers. Returns ``None`` when no test
-    split exists.
+    :func:`evaluate`). Returns ``None`` when no test split exists.
     """
     seq_len = int(getattr(args, "seq_len", 128))
     state_carry = max(1, int(getattr(args, "state_carry", 1)))
-    if test_data is not None:
-        data = test_data
-        start = 0 if test_start is None else int(test_start)
-        end = int(data.shape[0]) if test_end is None else int(test_end)
-        if end - start <= seq_len * state_carry + 2:
-            print("[TEST] Test split too small for seq_len/state_carry; skipping.")
-            return None
-        return evaluate(
-            model, data, int(getattr(args, "batch_size", 16)), seq_len, state_carry,
-            device, start, end,
-            int(getattr(args, "eval_batches", 30)), amp_dtype, seed=987654,
-        )
-    candidate = getattr(args, "test_encoded", None)
-    if candidate is None:
-        candidate = getattr(args, "test_split", None)
-        if isinstance(candidate, (int, float)):
-            candidate = None
-    if candidate is None:
+    if test_data is None:
         print("[TEST] No test split available; skipping.")
         return None
-    encoded_np = np.asarray(candidate)
-    if encoded_np.ndim != 1 or len(encoded_np) == 0:
-        print("[TEST] Test split is empty; skipping.")
-        return None
-    if len(encoded_np) <= seq_len * state_carry + 2:
+    data = test_data
+    start = 0 if test_start is None else int(test_start)
+    end = int(data.shape[0]) if test_end is None else int(test_end)
+    if end - start <= seq_len * state_carry + 2:
         print("[TEST] Test split too small for seq_len/state_carry; skipping.")
         return None
-    data = torch.from_numpy(encoded_np.astype(np.int32))
-    if device.type == "cuda":
-        data = data.to(device)
     return evaluate(
         model, data, int(getattr(args, "batch_size", 16)), seq_len, state_carry,
-        device, 0, len(encoded_np),
+        device, start, end,
         int(getattr(args, "eval_batches", 30)), amp_dtype, seed=987654,
     )
 
@@ -1441,7 +1418,7 @@ def _run_training(args, device, resources):
     print_checkpoint_info(best_payload)
     generated = best_model.generate(
         prompt=args.prompt, tokenizer=best_tokenizer, max_new_tokens=args.generate,
-        memory_chunk_size=int(best_payload.get("config", {}).get("seq_len", args.seq_len)),
+        memory_chunk_size=_memory_chunk_size(best_payload),
         temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
         repetition_penalty=args.repetition_penalty,
         repetition_window=args.repetition_window,

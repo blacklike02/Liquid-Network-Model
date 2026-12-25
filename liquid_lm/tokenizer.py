@@ -83,9 +83,6 @@ class CharTokenizer:
         return cls(config["char_to_idx"], config["idx_to_char"])
 
 
-_BPE_ENCODE_CHUNK = 2_000_000
-
-
 class BPETokenizer:
     kind = "bpe"
 
@@ -142,7 +139,7 @@ class BPETokenizer:
                 raise IndexError(
                     f"BPE token id {idx} out of range for vocab size {size}"
                 )
-        # skip_special_tokens=False so dialogue/FIM tags survive roundtrip.
+        # skip_special_tokens=False so dialogue/reserved legacy tokens survive roundtrip.
         return self._tok.decode(id_list, skip_special_tokens=False)
 
     def token_to_id(self, token: str):

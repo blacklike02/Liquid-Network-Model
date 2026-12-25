@@ -20,9 +20,6 @@ def sanitize_value(value):
     return value
 
 
-sanitize_metrics = sanitize_value
-
-
 def write_json(path, value):
     """Publish complete snapshots; readers never observe a partial JSON file."""
     path = Path(path)

@@ -670,7 +670,7 @@ class LiquidLanguageModel(nn.Module):
 
         if self._can_batch_sequence(seq_len) and not last_token_only:
             features, hidden = self._forward_sequence_layers(
-                x, hidden, dt, fused, mix_weights, input_projections, last_token_only,
+                x, hidden, dt, fused, mix_weights, input_projections,
             )
         else:
             cell0 = self.cells[0]
@@ -693,7 +693,7 @@ class LiquidLanguageModel(nn.Module):
             hidden = list(hidden) + [new_conv_buf]
         return logits, hidden
 
-    def _forward_sequence_layers(self, x, hidden, dt, fused, mixes, projections, last_token_only):
+    def _forward_sequence_layers(self, x, hidden, dt, fused, mixes, projections):
         """Finish each layer before batching the next layer's independent work.
 
         Recurrent states remain sequential. Residuals/FFNs only feed the next
@@ -713,8 +713,7 @@ class LiquidLanguageModel(nn.Module):
         # gradient checkpointing keeps the per-token path.
         chunk_scan = self.chunk_scan
         use_chunk_scan = (
-            chunk_scan > 1 and self.gate_mode == "ltc" and not last_token_only
-            and not use_ckpt
+            chunk_scan > 1 and self.gate_mode == "ltc" and not use_ckpt
         )
         for index in range(state_count):
             layer = index % num_layers
@@ -722,7 +721,7 @@ class LiquidLanguageModel(nn.Module):
             xp, tx = cell.precompute_x(x, projections[layer])
             state = hidden[index]
             outputs = []
-            keep_sequence = index + 1 < state_count or not last_token_only or has_innovation
+            keep_sequence = True  # caller guarantees last_token_only=False
             fused_w, fused_b = fused[layer]
             mix_w = mixes[layer]
             input_projection = projections[layer]
@@ -771,9 +770,8 @@ class LiquidLanguageModel(nn.Module):
             outputs = []
             for x_t in _time_slices(x):
                 output, hidden[self.recurrent_state_count] = self.innovation_memory(x_t, hidden[self.recurrent_state_count], dt=dt)
-                if not last_token_only:
-                    outputs.append(output)
-            x = output.unsqueeze(1) if last_token_only else torch.stack(outputs, dim=1)
+                outputs.append(output)
+            x = torch.stack(outputs, dim=1)
         return x, hidden
 
     def _forward_with_chunk_memory(self, tokens, hidden, memory, fused, chunk_size):

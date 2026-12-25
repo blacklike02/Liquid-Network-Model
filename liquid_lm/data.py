@@ -448,11 +448,7 @@ def read_text_robust(path: Path) -> tuple[str, str | None]:
 
 def _tabular_encoding(path: Path) -> str | None:
     _, detected = read_text_robust(path)
-    if not detected:
-        return None
-    if detected.startswith("low-confidence:"):
-        return detected
-    return detected
+    return detected or None
 
 
 def load_one_file(path: Path) -> tuple[str, str | None]:

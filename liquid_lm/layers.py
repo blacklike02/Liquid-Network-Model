@@ -645,7 +645,8 @@ class LiquidCell(nn.Module):
     with an associative scan. For chunk_scan > 1 this is a *different model*
     (coefficients lag by up to C-1 tokens), not an optimization of the LTC
     equations; chunk_scan == 1 reduces exactly to the sequential _ltc_step
-    loop. Model-level wiring does not exist yet (follow-up).
+    loop. Model-level wiring is in LiquidLanguageModel (chunk_scan plumbing
+    in model.py).
     """
 
     def __init__(
@@ -739,11 +740,17 @@ class LiquidCell(nn.Module):
         fused_b = torch.cat([fused_w.new_zeros(H), self.tau_net[0].bias])
         return fused_w, fused_b
 
-    def _fused_from_h(
-        self, h: torch.Tensor,
-        fused_w: torch.Tensor | None, fused_b: torch.Tensor | None,
+    def _tau_from_raw(
+        self, tau_raw: torch.Tensor, mix_w: torch.Tensor | None,
     ) -> torch.Tensor:
-        return F.linear(h, fused_w, fused_b)
+        if self.multi_tau:
+            tau_raw = tau_raw.view(*tau_raw.shape[:-1], 3, self.hidden_size)
+            tau_fast = F.softplus(tau_raw[..., 0, :] - 2.0) + 0.05
+            tau_med = F.softplus(tau_raw[..., 1, :]) + 0.01
+            tau_slow = F.softplus(tau_raw[..., 2, :] + 2.0) + 0.001
+            w = F.softmax(self.tau_mix, dim=0) if mix_w is None else mix_w
+            return w[0] * tau_fast + w[1] * tau_med + w[2] * tau_slow
+        return F.softplus(tau_raw) + self.min_tau
 
     def input_projection_weights(self):
         """Pack input-only affine projections once per sequence, retaining grads.
@@ -828,7 +835,7 @@ class LiquidCell(nn.Module):
         is solved exactly over this substep with "frozen" candidate/tau.
         Returns the updated state and diagnostic candidate/tau tensors."""
         H = self.hidden_size
-        fused = self._fused_from_h(h, fused_w, fused_b)
+        fused = F.linear(h, fused_w, fused_b)
         use_triton = self._use_triton_tail(h)
         if use_triton:
             candidate, tau_hidden = _ltc_activations_triton_autograd(fused, xp, tx)
@@ -843,15 +850,7 @@ class LiquidCell(nn.Module):
                 h, candidate, tau_raw, mix_w, sub_dt, self.min_tau, self.multi_tau
             )
             return h_new, candidate, None
-        if self.multi_tau:
-            tau_raw = tau_raw.view(-1, 3, H)
-            tau_fast = F.softplus(tau_raw[:, 0, :] - 2.0) + 0.05
-            tau_med = F.softplus(tau_raw[:, 1, :]) + 0.01
-            tau_slow = F.softplus(tau_raw[:, 2, :] + 2.0) + 0.001
-            w = F.softmax(self.tau_mix, dim=0) if mix_w is None else mix_w
-            tau = w[0] * tau_fast + w[1] * tau_med + w[2] * tau_slow
-        else:
-            tau = F.softplus(tau_raw) + self.min_tau
+        tau = self._tau_from_raw(tau_raw, mix_w)
         decay = torch.exp(-sub_dt / tau)
         h_new = decay * h + (1.0 - decay) * candidate
         return h_new, candidate, tau
@@ -868,19 +867,11 @@ class LiquidCell(nn.Module):
         Torch math only (no Triton tail): the scan path is a research variant.
         """
         H = self.hidden_size
-        fused = self._fused_from_h(h_frozen, fused_w, fused_b)  # (B, 2H)
+        fused = F.linear(h_frozen, fused_w, fused_b)  # (B, 2H)
         candidate = torch.tanh(xp + fused[:, :H].unsqueeze(1))
         tau_hidden = torch.tanh(fused[:, H:].unsqueeze(1) + tx)
         tau_raw = self.tau_net[2](tau_hidden)
-        if self.multi_tau:
-            tau_raw = tau_raw.view(*tau_raw.shape[:-1], 3, H)
-            tau_fast = F.softplus(tau_raw[..., 0, :] - 2.0) + 0.05
-            tau_med = F.softplus(tau_raw[..., 1, :]) + 0.01
-            tau_slow = F.softplus(tau_raw[..., 2, :] + 2.0) + 0.001
-            w = F.softmax(self.tau_mix, dim=0) if mix_w is None else mix_w
-            tau = w[0] * tau_fast + w[1] * tau_med + w[2] * tau_slow
-        else:
-            tau = F.softplus(tau_raw) + self.min_tau
+        tau = self._tau_from_raw(tau_raw, mix_w)
         decay = torch.exp(-sub_dt / tau)
         return decay, candidate
 
@@ -939,7 +930,7 @@ class LiquidCell(nn.Module):
         """Closed form of CfC: two candidates ff1/ff2 plus a learnable sigmoid
         interpolation t_interp(x,h,dt) between them — no ODE."""
         H = self.hidden_size
-        fused = self._fused_from_h(h, fused_w, fused_b)
+        fused = F.linear(h, fused_w, fused_b)
         if self._use_triton_cfc(h) and _cfc_triton_supported(fused, xp, tx, sub_dt):
             return _cfc_triton_autograd(fused, xp, tx, sub_dt)
         ff1 = torch.tanh(xp[:, :H] + fused[:, :H])

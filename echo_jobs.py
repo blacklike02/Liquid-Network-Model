@@ -32,7 +32,7 @@ import time
 import uuid
 
 from liquid_lm.job_control import read_json, sanitize_value, write_json
-from liquid_lm.job_process import ProcessTree, pdeathsig_preexec
+from liquid_lm.job_process import ProcessTree
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = Path(__file__).resolve()

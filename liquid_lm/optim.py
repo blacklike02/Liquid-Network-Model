@@ -292,8 +292,8 @@ def make_optimizer(model, args, device):
         # keep the legacy default instead of failing.
         muon_scale = getattr(args, "muon_scale", MUON_SCALE_LEGACY)
         print(
-            f"[OPT] Muon: {sum(p.numel() for p in muon_params):,} параметров "
-            f"(hidden-матрицы, scale={muon_scale}) | AdamW: {sum(p.numel() for _, p in adamw_params):,}"
+            f"[OPT] Muon: {sum(p.numel() for p in muon_params):,} parameters "
+            f"(hidden matrices, scale={muon_scale}) | AdamW: {sum(p.numel() for _, p in adamw_params):,}"
         )
         muon = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum,
                     weight_decay=args.weight_decay, ns_steps=args.muon_ns_steps,
