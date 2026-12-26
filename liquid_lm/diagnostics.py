@@ -93,12 +93,22 @@ def mqar_task(
     Each query is a key followed by its stored value, and only the position of
     the query key is supervised (it must predict the value). Pairs and queries
     are therefore indistinguishable from the model's side — the only signal is
-    which value was bound to which key.
+    which value was bound to which key. Keys are drawn without replacement
+    within a row, so every query has exactly one correct value.
     """
     if not 1 <= n_queries <= n_pairs:
         raise ValueError("n_queries must be in [1, n_pairs]")
+    if n_pairs > n_keys:
+        raise ValueError(
+            "n_pairs must be <= n_keys: keys are sampled without replacement, "
+            "so each key is bound to exactly one value"
+        )
     num_classes = 2 * n_keys
-    keys = torch.randint(0, n_keys, (batch, n_pairs), generator=generator)
+    # Unique keys per row: a duplicated key would bind two different values and
+    # make the supervised query target ambiguous.
+    keys = torch.empty(batch, n_pairs, dtype=torch.long)
+    for row in range(batch):
+        keys[row] = torch.randperm(n_keys, generator=generator)[:n_pairs]
     # A pair's value must not be recoverable from the key alone, so values are
     # drawn independently and permuted per row.
     values = torch.empty(batch, n_pairs, dtype=torch.long)

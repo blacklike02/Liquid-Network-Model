@@ -114,6 +114,32 @@ class DiagnosticsTaskTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mqar_task(1, _generator(), n_pairs=2, n_queries=3)
 
+    def test_mqar_rejects_more_pairs_than_keys(self):
+        # Keys are sampled without replacement, so more pairs than keys would
+        # force a duplicate key bound to two different values.
+        with self.assertRaises(ValueError):
+            mqar_task(1, _generator(), n_pairs=20, n_keys=16)
+
+    def test_mqar_allows_pairs_equal_to_keys(self):
+        batch = mqar_task(2, _generator(41), n_pairs=8, n_queries=2, n_keys=8)
+        self.assertEqual(batch.num_classes, 16)
+        self.assertLess(int(batch.tokens.max()), batch.num_classes)
+
+    def test_mqar_keys_are_unique_and_queries_unambiguous(self):
+        # Every key is bound to exactly one value, so each supervised query
+        # target must equal the value stored for that key.
+        batch = mqar_task(3, _generator(37), n_pairs=6, n_queries=3, n_keys=12)
+        stored = batch.tokens[:, :12].reshape(3, 6, 2)
+        mask = batch.targets != IGNORE_INDEX
+        for row in range(3):
+            association = {int(k): int(v) for k, v in stored[row]}
+            self.assertEqual(len(association), 6)
+            for pos in range(3):
+                key_pos = 12 + 2 * pos
+                self.assertTrue(bool(mask[row, key_pos]))
+                key = int(batch.tokens[row, key_pos])
+                self.assertEqual(int(batch.targets[row, key_pos]), association[key])
+
 
 if __name__ == "__main__":
     unittest.main()
