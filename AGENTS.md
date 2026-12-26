@@ -144,6 +144,27 @@ git diff --check
 
 ## Unattended training and agent usage
 
+- **Never ask the owner to choose priorities or rank options.** This is a
+  standing rule, not limited to delegated tasks or missing answers. When work
+  has several defensible scopes or next steps, pick one yourself: prefer the
+  smallest change that fixes the confirmed defect, keep everything else
+  opt-in, state the assumption in one sentence, and continue. Presenting an
+  A/B/C menu and waiting is a failure mode, not thoroughness.
+- When the user explicitly delegates decisions or says they will not answer
+  questions, treat that as a standing instruction for the current task. Do not
+  ask them to choose between options, repeat a resolved question, or pause for
+  routine confirmation. Choose a safe, reversible default consistent with the
+  task, project constraints and available evidence; state the assumption briefly
+  and continue.
+- Ask the user only when a genuine blocker cannot be resolved safely from the
+  repository and task context, such as missing access or authorization for an
+  irreversible action. Resolve ordinary scope details, priorities, test
+  failures and implementation choices yourself. Prefer backward-compatible,
+  opt-in changes when compatibility is uncertain.
+- If the user requests subagents, give them bounded, independent execution
+  tasks and coordinate their results. If an agent asks a routine clarification,
+  provide a reasonable assumption and continue rather than relaying the
+  question to the user.
 - Use `echo_jobs.py launch/status/result/stop` and a reviewed JSON recipe.
   `examples/unattended_training.json` is a template, not permission to run it.
 - Default to unattended training. Before launch, fix the recipe, data splits,

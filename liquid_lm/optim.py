@@ -36,6 +36,24 @@ MUON_SCALES = (MUON_SCALE_LEGACY, MUON_SCALE_RMS)
 # 0.2 * sqrt(max(m, n)) therefore gives RMS ~= 0.2 for every shape.
 MUON_RMS_TARGET = 0.2
 
+MUON_SCOPE_ALL = "all"
+MUON_SCOPE_OUT_PROJ = "out_proj"
+# ``all`` keeps the historical behaviour (every 2-D hidden matrix). ``out_proj``
+# follows "Muon Meets Mamba", which finds that restricting Muon to output
+# projections beats applying it to in/state matrices; the rest stay in AdamW.
+MUON_SCOPES = (MUON_SCOPE_ALL, MUON_SCOPE_OUT_PROJ)
+
+
+def is_muon_out_proj(name: str) -> bool:
+    """True for parameter names that are output projections.
+
+    Covers the cell/attention ``out_proj`` matrices and the FFN output
+    projection (``w_out``). Input and state matrices (``in_proj``, ``x_proj``,
+    ``h_proj``, ``tau_net``, ``w_in``) and any low-rank factors are excluded.
+    """
+    qualifier = name.rsplit(".", 1)[0]
+    return qualifier.endswith(("out_proj", "w_out"))
+
 
 def muon_update_scale(rows: int, cols: int, mode: str = MUON_SCALE_LEGACY) -> float:
     """Per-matrix Muon update scale for an ``rows`` x ``cols`` parameter.
@@ -175,30 +193,63 @@ class MultiScheduler:
             sch.load_state_dict(st)
 
 
+LR_SCHEDULE_COSINE = "cosine"
+LR_SCHEDULE_WSD = "wsd"
+LR_SCHEDULES = (LR_SCHEDULE_COSINE, LR_SCHEDULE_WSD)
+
+
 def make_scheduler(
     optimizer, total_steps, warmup_steps, min_lr_ratio,
     stage_split_step=None, stage_lr_ratio=0.3,
+    schedule=LR_SCHEDULE_COSINE, wsd_cooldown_ratio=0.2,
 ):
-    """Warmup + cosine decay.
+    """Warmup + cosine decay, or the opt-in WSD shape.
 
-    With stage_split_step (the update index where the long-context stage
-    starts) the schedule has two phases:
+    ``schedule="cosine"`` (default) is unchanged: a single cosine from the peak
+    down to ``min_lr_ratio``. With stage_split_step (the update index where the
+    long-context stage starts) the schedule has two phases:
       1. warmup, then cosine from 1.0 down to stage_lr_ratio, reached exactly
          at stage_split_step;
       2. an accelerated linear decay from stage_lr_ratio to min_lr_ratio over
          the remaining updates (the long-context stage).
-    Without it (None) the schedule is the plain single cosine."""
+    Without it (None) the schedule is the plain single cosine.
+
+    ``schedule="wsd"`` (warmup-stable-decay, Hägele et al. arXiv:2405.18392) is
+    experimental and opt-in: linear warmup, constant peak, then a cooldown over
+    the last ``wsd_cooldown_ratio`` of the run with a ``1 - sqrt`` shape. It
+    exists so a run can be branched from one stable checkpoint; it is *not*
+    validated on this model and must not silently replace the cosine default.
+    ``stage_split_step`` is rejected with it, because a two-stage long-context
+    split and a decay window would both try to own the same tail of the run.
+    """
+    if schedule not in LR_SCHEDULES:
+        raise ValueError(f"Unknown lr schedule: {schedule!r} (expected one of {LR_SCHEDULES})")
     total_steps = max(total_steps, 1)
     warmup_steps = max(0, min(warmup_steps, total_steps - 1))
     two_phase = stage_split_step is not None and 0 < stage_split_step < total_steps
+    if schedule == LR_SCHEDULE_WSD and two_phase:
+        raise ValueError(
+            "--lr-schedule wsd cannot be combined with a long-context stage split: "
+            "the cooldown window and the stage tail would both control the LR"
+        )
     if two_phase:
         split = int(stage_split_step)
         warmup_steps = max(0, min(warmup_steps, split - 1))
         stage_ratio = min(1.0, max(float(stage_lr_ratio), float(min_lr_ratio)))
+    if not 0.0 < float(wsd_cooldown_ratio) <= 1.0:
+        raise ValueError("wsd_cooldown_ratio must be in (0, 1]")
+    cooldown_steps = max(1, min(total_steps - warmup_steps, int(round(wsd_cooldown_ratio * total_steps))))
+    cooldown_start = total_steps - cooldown_steps
 
     def lr_lambda(step):
         if step < warmup_steps:
             return max(step + 1, 1) / max(warmup_steps, 1)
+        if schedule == LR_SCHEDULE_WSD:
+            if step < cooldown_start:
+                return 1.0
+            progress = (step - cooldown_start) / max(cooldown_steps, 1)
+            progress = min(max(progress, 0.0), 1.0)
+            return min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - math.sqrt(progress))
         if two_phase:
             if step < split:
                 progress = (step - warmup_steps) / max(split - warmup_steps, 1)
@@ -280,20 +331,29 @@ def make_optimizer(model, args, device):
         excluded_ids = {id(base.embedding.weight), id(out_linear.weight)}
         if out_linear.bias is not None:
             excluded_ids.add(id(out_linear.bias))
+        # getattr: programmatic/test arg namespaces predating --muon-scope and
+        # --muon-scale keep the historical behaviour instead of failing.
+        muon_scope = getattr(args, "muon_scope", MUON_SCOPE_ALL)
+        if muon_scope not in MUON_SCOPES:
+            raise ValueError(
+                f"Unknown Muon scope: {muon_scope!r} (expected one of {MUON_SCOPES})"
+            )
         muon_params, adamw_params = [], []
         for name, p in base.named_parameters():
             if not p.requires_grad:
                 continue
-            if p.ndim != 2 or id(p) in excluded_ids:
-                adamw_params.append((name, p))
-            else:
+            eligible = p.ndim == 2 and id(p) not in excluded_ids
+            if eligible and muon_scope == MUON_SCOPE_OUT_PROJ:
+                eligible = is_muon_out_proj(name)
+            if eligible:
                 muon_params.append(p)
-        # getattr: programmatic/test arg namespaces predating --muon-scale
-        # keep the legacy default instead of failing.
+            else:
+                adamw_params.append((name, p))
         muon_scale = getattr(args, "muon_scale", MUON_SCALE_LEGACY)
         print(
             f"[OPT] Muon: {sum(p.numel() for p in muon_params):,} parameters "
-            f"(hidden matrices, scale={muon_scale}) | AdamW: {sum(p.numel() for _, p in adamw_params):,}"
+            f"(scope={muon_scope}, scale={muon_scale}) "
+            f"| AdamW: {sum(p.numel() for _, p in adamw_params):,}"
         )
         muon = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum,
                     weight_decay=args.weight_decay, ns_steps=args.muon_ns_steps,

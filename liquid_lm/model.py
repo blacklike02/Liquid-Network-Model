@@ -665,6 +665,17 @@ class LiquidLanguageModel(nn.Module):
 
         if fused is None:
             fused = [cell.fused_h_weights() for cell in self.cells]
+            # Cast the packed recurrent weights once per forward. Autocast
+            # otherwise re-casts these fp32 tensors inside every F.linear of
+            # the per-token recurrent loop, which cost more than the tensor
+            # cores saved and made bf16 slower than fp32.
+            if torch.is_autocast_enabled(x.device.type):
+                target = torch.get_autocast_dtype(x.device.type)
+                fused = [
+                    (w.to(target), b.to(target)) if w is not None and w.dtype != target
+                    else (w, b)
+                    for w, b in fused
+                ]
         mix_weights = self._tau_mix_weights()
         input_projections = [cell.input_projection_weights() for cell in self.cells]
 

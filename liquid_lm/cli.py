@@ -199,17 +199,31 @@ def build_parser():
                         help="KD-loss weight: loss = (1-α)*CE + α*KL.")
     parser.add_argument("--kd-temperature", type=float, default=2.0)
     parser.add_argument("--kd-topk", type=int, default=32,
-                        help="Distillation on the teacher's top-k tokens with the KL split by the "
-                             "chain rule into a binary (mass on the top-k set) term and a "
-                             "conditional KL inside the set. 0 = the old full-vocabulary KL. "
-                             "The teacher now also gets the carried hidden state/memory across "
+                        help="Distillation on the teacher's top-k tokens. 0 = full-vocabulary "
+                             "KL. The teacher gets the carried hidden state/memory across "
                              "--state-carry subchunks (same context as the student).")
+    parser.add_argument("--kd-mode", type=str, choices=["topk", "dtk", "legacy"],
+                        default="topk",
+                        help="Top-k distillation formula. `topk` (default) is the exact "
+                             "chain-rule split of KL(teacher||student) over the teacher's top-k "
+                             "set and its complement. `dtk` keeps the Bernoulli mass term at "
+                             "T=1 and softens only the in-set conditional KL (LFM2-style; "
+                             "no extra T^2 is applied). `legacy` reproduces the previous "
+                             "formula, whose tail term is a bare mass ratio instead of a KL "
+                             "and can be negative; use it only to resume old runs.")
 
     parser.add_argument("--optimizer", type=str, choices=["adamw", "muon"], default="adamw")
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--muon-lr", type=float, default=0.02)
     parser.add_argument("--muon-momentum", type=float, default=0.95)
     parser.add_argument("--muon-ns-steps", type=int, default=5)
+    parser.add_argument("--muon-scope", type=str, choices=["all", "out_proj"], default="all",
+                        help="Which 2-D parameters Muon owns (only with --optimizer muon). "
+                             "all: every hidden matrix except embedding/readout (historical "
+                             "default). out_proj: only output projections, following "
+                             "'Muon Meets Mamba'; input/state matrices stay in AdamW. "
+                             "Changing the scope between runs is rejected on resume, "
+                             "because the optimizer state is grouped by parameter.")
     parser.add_argument("--muon-scale", type=str, choices=["legacy", "rms"], default="legacy",
                         help="Muon per-matrix update scaling (only with --optimizer muon). "
                              "legacy: max(1, rows/cols)^0.5 (original heuristic, default). "
@@ -217,6 +231,16 @@ def build_parser():
                              "orthogonalized update RMS ~= 0.2 like AdamW (arXiv:2502.16982).")
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--lr-schedule", type=str, choices=["cosine", "wsd"], default="cosine",
+                        help="Learning-rate shape. `cosine` (default) is the existing "
+                             "warmup + cosine decay. `wsd` (experimental, opt-in) is "
+                             "warmup -> constant peak -> 1-sqrt cooldown over the last "
+                             "--wsd-cooldown-ratio of the run; it exists to branch runs "
+                             "from one stable checkpoint and is not validated on this model. "
+                             "Incompatible with a long-context stage split.")
+    parser.add_argument("--wsd-cooldown-ratio", type=float, default=0.2,
+                        help="Fraction of the run spent decaying under --lr-schedule wsd "
+                             "(must be in (0, 1]; ignored by the cosine default).")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--ema-decay", type=float, default=0.999)
 
@@ -318,6 +342,13 @@ def validate_training_ranges(args, parser=None) -> None:
         _fail(parser, "--dialogue-anchor-ratio must be between 0 and 1")
     if not math.isfinite(args.min_lr_ratio) or not 0.0 <= args.min_lr_ratio <= 1.0:
         _fail(parser, "--min-lr-ratio must be between 0 and 1")
+    if not math.isfinite(getattr(args, "wsd_cooldown_ratio", 0.2)) or not 0.0 < getattr(
+        args, "wsd_cooldown_ratio", 0.2
+    ) <= 1.0:
+        _fail(parser, "--wsd-cooldown-ratio must be in (0, 1]")
+    if getattr(args, "lr_schedule", "cosine") == "wsd" and getattr(args, "stage_lr_ratio", None) is not None:
+        _fail(parser, "--lr-schedule wsd is incompatible with --stage-lr-ratio "
+                      "(the cooldown window and the long-context stage would both control the LR)")
     if getattr(args, "memory_dim", 0) < 0:
         _fail(parser, "--memory-dim must be >= 0")
     if args.memory_slots < 0:

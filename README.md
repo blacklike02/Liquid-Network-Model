@@ -697,6 +697,16 @@ Linear warmup (`--warmup-steps`, measured in **optimizer updates**, not
 iterations) is followed by cosine decay to `--min-lr-ratio × lr`. Total updates
 are `epochs × ceil(steps_per_epoch / grad_accumulation)`.
 
+`--lr-schedule wsd` is an experimental alternative (dossier §7.2, opt-in): the
+same linear warmup, then a constant peak, then a `1 - sqrt` cooldown over the
+final `--wsd-cooldown-ratio` of the run. It reaches a non-zero final LR rather
+than `--min-lr-ratio × lr`, which is the point of the shape — a run stopped at
+the plateau stays usable and can be branched without re-warming. It has not
+been validated on this model, so `cosine` remains the default. WSD cannot be
+combined with a long-context stage split (`--long-epochs`), because two decay
+shapes would then compete; the cooldown ratio is recorded in the resume
+fingerprint so a changed schedule is rejected instead of silently applied.
+
 ### EMA (`--ema-decay`, default `0.999`)
 
 Weights use a moving average with warmup
@@ -709,6 +719,15 @@ continues with regular weights. `--ema-decay 0` disables EMA.
 
 `auto` selects bf16 when supported and otherwise fp16; `fp16` enables GradScaler;
 `off`, or CPU execution, disables mixed precision.
+
+Measured on RTX 5050 Laptop (batch 8, seq 32, hidden 128) after the 26 December
+2026 speed work: fp32 119 ms/step, bf16 127 ms, fp16 125 ms. On the larger
+reference (batch 8, seq 64, hidden 384) bf16 is *slower* than fp32 — 279 ms
+against 220 ms — and generation shows the same ordering (177 ms vs 131 ms).
+The recurrent step converts its state every token, and at this model size the
+tensor cores have almost nothing to accelerate, so mixed precision does not pay
+for itself. `--amp off` (fp32) is the better default for training this
+architecture; revisit only after the LTC step is fused into one kernel.
 
 ### torch.compile (`--compile`)
 
@@ -774,8 +793,23 @@ across the window. Measure on your own dimensions before relying on it.
 `loss = (1−α)·CE + α·T²·KL(teacher‖student)`, where `α = --kd-alpha` and
 `T = --kd-temperature`. Teacher and student tokenizers must have identical token
 IDs and configurations. The teacher carries hidden state and ChunkMemory across
-sub-chunks, resetting both at the start of each span. Top-k KD computes the tail
-in log space to preserve gradients for highly confident predictions.
+sub-chunks, resetting both at the start of each span.
+
+`--kd-topk > 0` restricts the loss to the teacher's top-k set `I` using the
+exact chain-rule split of the KL:
+
+```
+KL = Σ_I p_t·(log p_t − log p_s) + Σ_{I^c} p_t·(log p_t − log p_s)
+```
+
+Both sums are evaluated in log space, so the result equals the full-vocabulary
+KL (verified to ~1e-5 in float32, ~3e-7 in float64) and stays finite for
+saturated logits and for masked `-inf` teacher positions. `--kd-mode` selects
+the formula: `topk` (default, exact KL), `dtk` (LFM2 decoupled temperature — the
+Bernoulli mass term stays at `T=1` while the in-set conditional KL is softened
+by `T` and weighted by `T²·P_t`; no extra `T²` is applied) and `legacy`, which
+reproduces the pre-2026-12 formula whose tail bucket was a bare mass ratio
+rather than a KL and could be negative. Use `legacy` only to resume an old run.
 
 ### Early stopping and saving
 
@@ -1061,9 +1095,12 @@ The training backend has its separate `--train-cuda-graphs` flag described above
 | `--muon-lr` | `0.02` | Muon learning rate |
 | `--muon-momentum` | `0.95` | Muon momentum |
 | `--muon-ns-steps` | `5` | Newton–Schulz iterations |
+| `--muon-scope` | `all` | Which 2-D parameters Muon owns: `all` (every hidden matrix except embedding/readout) or `out_proj` (only output projections, following "Muon Meets Mamba"; input/state matrices stay in AdamW). Measured on the V=4096/H=384/L=2 reference with `ffn_mult=1`: 2,949,120 parameters in Muon under `all` versus 294,912 under `out_proj`. Changing the scope between runs is rejected on resume because the optimizer state is grouped per parameter |
 | `--muon-scale` | `legacy` | Muon update scaling: `legacy` (`max(1, rows/cols)^0.5`) or `rms` (Moonlight RMS-matched, update RMS ≈ 0.2 for all shapes). In matched-token A/B on RTX 5050, `rms` reached val loss 2.572/2.574 vs legacy 2.878/2.923 (2 seeds); part of the gain is a larger effective LR at fixed `--muon-lr`, so re-tune `--muon-lr` per mode before adopting as default |
 | `--tbptt-warmup` | `0` | Interior-loss TBPTT: first N positions of each subchunk are forward-only warmup (no loss/backward). Exact token-weighted normalization over valid tokens; quality-neutral in matched-token tests, no wall-time win measured on RTX 5050 at seq-len 64 (19.4 vs 19.3 s/epoch). Incompatible with `--train-cuda-graphs` |
 | `--min-lr-ratio` | `0.1` | Final fraction of LR in cosine decay |
+| `--lr-schedule` | `cosine` | LR shape: `cosine` (warmup + cosine decay) or `wsd` (experimental, opt-in: warmup → constant peak → `1 - sqrt` cooldown). `wsd` exists to branch runs from one stable checkpoint and is not yet validated on this model; it is rejected together with a long-context stage split, and `wsd_cooldown_ratio` is part of the resume schedule fingerprint |
+| `--wsd-cooldown-ratio` | `0.2` | Fraction of the run spent in the WSD cooldown (must be in (0, 1]; ignored by `cosine`) |
 | `--warmup-steps` | `100` | Warmup optimizer updates |
 | `--weight-decay` | `1e-4` | Weight decay |
 | `--ema-decay` | `0.999` | EMA (`0` or `[0.8, 1)`) |
@@ -1075,6 +1112,8 @@ The training backend has its separate `--train-cuda-graphs` flag described above
 | `--teacher-checkpoint` | — | Teacher checkpoint |
 | `--kd-alpha` | `0.3` | KD-loss weight |
 | `--kd-temperature` | `2.0` | Temperature |
+| `--kd-topk` | `32` | Distil on the teacher's top-k set (`0` = full-vocabulary KL) |
+| `--kd-mode` | `topk` | Top-k formula: `topk` (exact KL), `dtk` (LFM2 split temperature), `legacy` (pre-2026-12, kept for resumes) |
 
 ### Device and speed
 
@@ -1221,7 +1260,8 @@ weight copies after loading the model.
 
 Resume is fail-fast: schedule-defining arguments (`lr`, `optimizer`,
 `steps_per_epoch`, `grad_accumulation`, `warmup_steps`, `min_lr_ratio`,
-`stage_lr_ratio`, `muon_lr`, `weight_decay`) are checked against the
+`stage_lr_ratio`, `muon_lr`, `weight_decay`, `muon_scale`, `muon_scope`,
+`tbptt_warmup`) are checked against the
 checkpoint's schedule fingerprint, and optimizer/scheduler/scaler state must
 load atomically — a mismatch is rejected instead of silently continuing with
 fresh state. Total `--epochs` is deliberately excluded from the fingerprint,
@@ -1320,12 +1360,14 @@ The model is recurrent, so the time loop is sequential:
 - ChunkMemory is active during generation/chat when `--memory-slots > 0`; it
   reads and writes chunk summaries at the checkpoint's `seq_len` boundaries.
   This bounded FIFO is not full-history attention and resets for each request.
-- With `--kd-topk > 0`, distillation represents the teacher's probability mass
-  outside top-k as a tail bucket; `--kd-topk 0` enables full-vocabulary KL,
-  with greater memory and compute cost.
-- Triton supports LTC inference and first-order training backward; CfC uses
-  the PyTorch path. ChunkMemory is a project-specific summary mechanism; its
-  existence does not establish reliable long-term conversational recall.
+- With `--kd-topk > 0`, distillation is restricted to the teacher's top-k set
+  and its complement; `--kd-topk 0` enables full-vocabulary KL, with greater
+  memory and compute cost. `--kd-mode legacy` exists only for run compatibility
+  and understates the KL because its tail term is a bare mass ratio.
+- Triton supports LTC and CfC inference and first-order training backward;
+  CfC uses its own fused closed-form kernel with automatic Torch fallback.
+  ChunkMemory is a project-specific summary mechanism; its existence does not
+  establish reliable long-term conversational recall.
 - Cell-level gradient checkpointing may not save memory.
 - The Python recurrent loop limits long-sequence throughput. Measure the intended
   batch size, hidden size and backend when comparing CPU/GPU performance.

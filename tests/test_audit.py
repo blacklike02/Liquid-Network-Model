@@ -10,37 +10,93 @@ import torch
 from liquid_lm.cli import build_parser, main
 from liquid_lm.layers import ChunkMemory
 from liquid_lm.model import LiquidLanguageModel, load_checkpoint_raw, save_checkpoint
+from liquid_lm.optim import is_muon_out_proj, make_optimizer
 from liquid_lm.tokenizer import CharTokenizer
 from liquid_lm.training import kd_loss_full, kd_loss_topk, run_training
 
 
 class DistillationNumericsTests(unittest.TestCase):
-    def test_saturated_student_matches_double_precision_partition_and_gradient(self):
+    def test_saturated_student_matches_double_precision_kl_and_gradient(self):
+        # The top-k split must stay an exact KL even when every logit saturates,
+        # so the reference is the full-vocabulary KL in double precision.
         for student_values, teacher_values in (
             ([30., 0., 0.], [1., 0., 0.]),
             ([0., 30., 0.], [1., 0., 0.]),
             ([0., 0., 0.], [30., 0., 0.]),
+            ([0., 0., 0.], [0., 0., 0.]),
         ):
             with self.subTest(student=student_values, teacher=teacher_values):
                 student = torch.tensor([student_values], requires_grad=True)
                 teacher = torch.tensor([teacher_values])
                 reference_student = student.detach().double().requires_grad_()
-                ls = reference_student.log_softmax(-1)
-                lt = teacher.double().log_softmax(-1)
-                # The teacher's top token is index 0 in each case.
-                log_tail_t = torch.logsumexp(lt[:, 1:], -1)
-                log_tail_s = torch.logsumexp(ls[:, 1:], -1)
-                expected = (
-                    lt[:, 0].exp() * (lt[:, 0] - ls[:, 0])
-                    + log_tail_t.exp() * (log_tail_t - log_tail_s)
-                )
+                expected = kd_loss_full(reference_student, teacher.double(), 1.)
                 actual = kd_loss_topk(student, teacher, 1., 1)
                 actual.sum().backward()
                 expected.sum().backward()
-                torch.testing.assert_close(actual.double(), expected, atol=2e-6, rtol=2e-6)
+                self.assertTrue(torch.isfinite(actual).all().item())
+                self.assertTrue(torch.isfinite(student.grad).all().item())
+                torch.testing.assert_close(
+                    actual.double(), expected.double(), atol=2e-6, rtol=2e-6,
+                )
                 torch.testing.assert_close(
                     student.grad.double(), reference_student.grad, atol=2e-6, rtol=2e-6,
                 )
+
+    def test_topk_modes_match_full_kl_across_vocabularies(self):
+        # Regression for the chain-rule decomposition: every (V, k, T) combination
+        # must reproduce the full-vocabulary KL, and no mode may be negative.
+        torch.manual_seed(0)
+        for vocab, k, temperature in (
+            (8, 3, 2.0), (64, 5, 3.0), (256, 16, 1.0), (2048, 32, 0.5), (2048, 1, 2.0),
+        ):
+            with self.subTest(vocab=vocab, k=k, temperature=temperature):
+                teacher = torch.randn(16, vocab)
+                student = (teacher * 0.8 + torch.randn(16, vocab) * 0.5).requires_grad_()
+                expected = kd_loss_full(student, teacher, temperature)
+                actual = kd_loss_topk(student, teacher, temperature, k)
+                torch.testing.assert_close(actual, expected, atol=5e-5, rtol=5e-5)
+                self.assertGreaterEqual(actual.min().item(), -1e-6)
+                grad = torch.autograd.grad(actual.mean(), student)[0]
+                self.assertTrue(torch.isfinite(grad).all().item())
+
+    def test_legacy_mode_is_preserved_and_unknown_mode_rejected(self):
+        torch.manual_seed(3)
+        teacher = torch.randn(8, 64)
+        else_teacher = teacher.clone()
+        else_teacher[:, :3] += 4.0
+        student = else_teacher * 0.75 + torch.randn(8, 64) * 0.4
+        legacy = kd_loss_topk(student, else_teacher, 1., 32, mode="legacy")
+        exact = kd_loss_topk(student, else_teacher, 1., 32, mode="topk")
+        # The legacy tail term is a bare mass ratio, so it systematically
+        # understates the KL; the corrected default must not inherit that.
+        self.assertLess(legacy.mean().item(), exact.mean().item())
+        with self.assertRaises(ValueError):
+            kd_loss_topk(student, teacher, 1., 32, mode="nope")
+
+    def test_gradients_match_full_kl_for_partial_support(self):
+        """The value test above can pass while the gradient is wrong.
+
+        Training only sees the gradient, so the exact chain-rule split must
+        produce the same gradient as the full-vocabulary KL — including when the
+        top-k set covers a small fraction of the vocabulary and when k = 1.
+        """
+        torch.manual_seed(21)
+        for vocab, k, temperature in ((64, 5, 1.0), (256, 16, 0.5), (2048, 1, 2.0), (2048, 32, 2.0)):
+            with self.subTest(vocab=vocab, k=k, temperature=temperature):
+                teacher = torch.randn(8, vocab)
+                base = teacher * 0.8 + torch.randn(8, vocab) * 0.5
+                student = base.clone().requires_grad_(True)
+                control = base.clone().requires_grad_(True)
+                split = kd_loss_topk(student, teacher, temperature, k).mean()
+                full = kd_loss_full(control, teacher, temperature).mean()
+                grad_split, = torch.autograd.grad(split, student)
+                grad_full, = torch.autograd.grad(full, control)
+                cosine = torch.nn.functional.cosine_similarity(
+                    grad_split.flatten(), grad_full.flatten(), dim=0
+                ).item()
+                relative = (grad_split - grad_full).norm().item() / grad_full.norm().item()
+                self.assertGreater(cosine, 0.9999, msg=f"gradient direction differs (cos={cosine:.6f})")
+                self.assertLess(relative, 1e-4, msg=f"gradient magnitude differs by {relative:.2e}")
 
     def test_full_support_matches_full_kl_and_gradients(self):
         torch.manual_seed(12)
@@ -164,6 +220,28 @@ class TrainingFailureTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
             train.assert_not_called()
 
+    def test_kd_topk_covering_vocabulary_is_rejected(self):
+        # kd_loss_topk falls back to the full KL when k >= vocab, which would
+        # silently ignore --kd-mode. Training must refuse the recipe instead.
+        with tempfile.TemporaryDirectory() as folder:
+            # " abcd" has vocabulary 6, so 6 and above cover it entirely.
+            for kd_topk in (6, 32):
+                with self.subTest(kd_topk=kd_topk):
+                    args = build_parser().parse_args([
+                        "--device", "cpu", "--tokenizer", "char", "--epochs", "1",
+                        "--steps-per-epoch", "1", "--eval-batches", "1", "--batch-size", "1",
+                        "--seq-len", "8", "--state-carry", "1", "--grad-accumulation", "1",
+                        "--embedding-dim", "8", "--hidden-size", "8", "--num-layers", "1",
+                        "--dropout", "0", "--zoneout", "0", "--ema-decay", "0",
+                        "--generate", "0", "--kd-topk", str(kd_topk),
+                        "--teacher-checkpoint", str(Path(folder) / "teacher.pt"),
+                        "--data", folder, "--checkpoint", str(Path(folder) / "best.pt"),
+                        "--last-checkpoint", str(Path(folder) / "last.pt"),
+                    ])
+                    with patch("liquid_lm.training.load_texts", return_value=" abcd" * 400):
+                        with self.assertRaisesRegex(ValueError, "kd-topk"):
+                            run_training(args, torch.device("cpu"))
+
     def test_nonfinite_gradient_never_reaches_optimizer(self):
         for grad_clip in (0., 1.):
             with self.subTest(grad_clip=grad_clip), tempfile.TemporaryDirectory() as folder:
@@ -190,6 +268,127 @@ class TrainingFailureTests(unittest.TestCase):
                         run_training(args, torch.device("cpu"))
                     update.assert_not_called()
                 self.assertFalse((Path(folder) / "best.pt").exists())
+
+
+class ScheduleFingerprintTests(unittest.TestCase):
+    """Resume must reject a changed objective, not silently retrain it."""
+
+    @staticmethod
+    def _args(**overrides):
+        base = dict(
+            steps_per_epoch=100, grad_accumulation=1, warmup_steps=100,
+            min_lr_ratio=0.1, stage_lr_ratio=None, lr=2e-3, muon_lr=0.02,
+            optimizer="adamw", weight_decay=1e-4, muon_scale="legacy",
+            muon_scope="all", tbptt_warmup=0,
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def test_tbptt_warmup_is_part_of_the_fingerprint(self):
+        from liquid_lm.training import schedule_fingerprint, validate_schedule_fingerprint
+
+        saved = schedule_fingerprint(self._args(tbptt_warmup=8))
+        self.assertEqual(saved["tbptt_warmup"], 8)
+        with self.assertRaises(ValueError):
+            validate_schedule_fingerprint(self._args(tbptt_warmup=0), {"schedule_fingerprint": saved})
+
+    def test_absent_tbptt_warmup_keeps_old_checkpoints_resumable(self):
+        from liquid_lm.training import schedule_fingerprint, validate_schedule_fingerprint
+
+        saved = schedule_fingerprint(self._args(tbptt_warmup=8))
+        saved.pop("tbptt_warmup")
+        validate_schedule_fingerprint(self._args(tbptt_warmup=0), {"schedule_fingerprint": saved})
+
+
+class MuonScopeTests(unittest.TestCase):
+    """--muon-scope must re-partition parameters without losing or duplicating any."""
+
+    @staticmethod
+    def _args(scope):
+        return SimpleNamespace(
+            optimizer="muon", muon_scope=scope, muon_scale="legacy",
+            muon_lr=0.02, muon_momentum=0.95, muon_ns_steps=5,
+            lr=1e-3, weight_decay=1e-2,
+        )
+
+    @staticmethod
+    def _model():
+        return LiquidLanguageModel(
+            vocab_size=64, embedding_dim=16, hidden_size=16, num_layers=2, ffn_mult=1.0,
+        )
+
+    def test_name_predicate(self):
+        for name in (
+            "cells.0.out_proj.weight",
+            "cells.1.out_proj.weight",
+            "ffns.0.w_out.weight",
+            "ffns.1.w_out.weight",
+            "out_proj.weight",
+        ):
+            with self.subTest(expected=True, name=name):
+                self.assertTrue(is_muon_out_proj(name))
+        for name in (
+            "cells.0.in_proj.weight",
+            "cells.0.x_proj.weight",
+            "cells.0.h_proj.weight",
+            "cells.0.tau_net.0.weight",
+            "ffns.0.w_in.weight",
+            "embedding.weight",
+            "readout.weight",
+        ):
+            with self.subTest(expected=False, name=name):
+                self.assertFalse(is_muon_out_proj(name))
+
+    def test_scopes_partition_parameters_without_loss(self):
+        model = self._model()
+        all_ids = {id(p) for p in model.parameters() if p.requires_grad}
+        counts = {}
+        for scope in ("all", "out_proj"):
+            with self.subTest(scope=scope):
+                optimizer = make_optimizer(model, self._args(scope), torch.device("cpu"))
+                muon_ids = [id(p) for g in optimizer.muon.param_groups for p in g["params"]]
+                adamw_ids = [id(p) for g in optimizer.adamw.param_groups for p in g["params"]]
+                combined = muon_ids + adamw_ids
+                self.assertEqual(len(combined), len(set(combined)), "parameter in both optimizers")
+                self.assertEqual(set(combined), all_ids, "parameter lost by the partition")
+                counts[scope] = sum(
+                    p.numel() for g in optimizer.muon.param_groups for p in g["params"]
+                )
+        # Narrowing the scope must move matrices out of Muon, never in.
+        self.assertLess(counts["out_proj"], counts["all"])
+        self.assertGreater(counts["out_proj"], 0)
+
+    def test_out_proj_scope_contains_only_output_projections(self):
+        model = self._model()
+        optimizer = make_optimizer(model, self._args("out_proj"), torch.device("cpu"))
+        muon_ids = {id(p) for g in optimizer.muon.param_groups for p in g["params"]}
+        for name, param in model.named_parameters():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    id(param) in muon_ids,
+                    is_muon_out_proj(name),
+                    msg=f"{name} grouping disagrees with the scope predicate",
+                )
+
+    def test_embedding_and_readout_stay_in_adamw(self):
+        model = self._model()
+        for scope in ("all", "out_proj"):
+            with self.subTest(scope=scope):
+                optimizer = make_optimizer(model, self._args(scope), torch.device("cpu"))
+                muon_ids = {id(p) for g in optimizer.muon.param_groups for p in g["params"]}
+                self.assertNotIn(id(model.embedding.weight), muon_ids)
+                self.assertNotIn(id(model.readout.weight), muon_ids)
+
+    def test_invalid_scope_raises(self):
+        with self.assertRaises(ValueError):
+            make_optimizer(self._model(), self._args("everything"), torch.device("cpu"))
+
+    def test_cli_exposes_the_flag_with_the_historical_default(self):
+        parser = build_parser()
+        default = parser.parse_args([])
+        self.assertEqual(default.muon_scope, "all")
+        explicit = parser.parse_args(["--muon-scope", "out_proj"])
+        self.assertEqual(explicit.muon_scope, "out_proj")
 
 
 if __name__ == "__main__":

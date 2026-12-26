@@ -700,9 +700,16 @@ class LiquidCell(nn.Module):
             )
             if self.multi_tau:
                 self.tau_mix = nn.Parameter(torch.zeros(3))
+                # Per-slot shift/offset for the three speed constants. Kept as
+                # plain (non-buffer) tensors so checkpoints stay byte-identical,
+                # and re-cast lazily because autocast changes dtype per pass.
+                self._tau_shift_src = (-2.0, 0.0, 2.0)
+                self._tau_offset_src = (0.05, 0.01, 0.001)
+                self._tau_const_cache = {}
 
         self.norm = make_norm(norm_type, hidden_size)
         self.dropout = nn.Dropout(dropout)
+        self.dropout_p = float(dropout)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -743,14 +750,35 @@ class LiquidCell(nn.Module):
     def _tau_from_raw(
         self, tau_raw: torch.Tensor, mix_w: torch.Tensor | None,
     ) -> torch.Tensor:
-        if self.multi_tau:
-            tau_raw = tau_raw.view(*tau_raw.shape[:-1], 3, self.hidden_size)
-            tau_fast = F.softplus(tau_raw[..., 0, :] - 2.0) + 0.05
-            tau_med = F.softplus(tau_raw[..., 1, :]) + 0.01
-            tau_slow = F.softplus(tau_raw[..., 2, :] + 2.0) + 0.001
-            w = F.softmax(self.tau_mix, dim=0) if mix_w is None else mix_w
-            return w[0] * tau_fast + w[1] * tau_med + w[2] * tau_slow
-        return F.softplus(tau_raw) + self.min_tau
+        if not self.multi_tau:
+            return F.softplus(tau_raw) + self.min_tau
+        # One shift/offset pair per speed slot, broadcast over the whole tensor.
+        # Splitting into three slices (the previous form) launched three
+        # softplus kernels plus three adds per call, and this function is the
+        # single hottest Python frame of the recurrent step (28% of CPU time).
+        shifted = tau_raw.view(
+            *tau_raw.shape[:-1], 3, self.hidden_size
+        ) + self._tau_shift_type(tau_raw)
+        tau = F.softplus(shifted) + self._tau_offset_type(tau_raw)
+        w = F.softmax(self.tau_mix, dim=0) if mix_w is None else mix_w
+        return (tau * w.view(3, 1)).sum(dim=-2)
+
+    def _tau_shift_type(self, like: torch.Tensor) -> torch.Tensor:
+        return self._tau_const("shift", tuple(self._tau_shift_src), like)
+
+    def _tau_offset_type(self, like: torch.Tensor) -> torch.Tensor:
+        return self._tau_const("offset", tuple(self._tau_offset_src), like)
+
+    def _tau_const(self, name: str, values: tuple, like: torch.Tensor) -> torch.Tensor:
+        key = (name, like.dtype, like.device)
+        cached = self._tau_const_cache.get(key)
+        if cached is None:
+            # Shaped (3, 1) so it broadcasts against the (..., 3, H) view.
+            cached = torch.tensor(
+                values, dtype=like.dtype, device=like.device
+            ).view(3, 1)
+            self._tau_const_cache[key] = cached
+        return cached
 
     def input_projection_weights(self):
         """Pack input-only affine projections once per sequence, retaining grads.
@@ -964,7 +992,12 @@ class LiquidCell(nn.Module):
         else:
             h, _, _ = self._ltc_step(h, xp, tx, dt, fused_w, fused_b, mix_w)
 
-        out = self.norm(self.dropout(h))
+        # Dropout(0) and zoneout == 0 are identity by definition. Skipping them
+        # avoids two kernel launches per token per layer in the hot loop, which
+        # measurably dominated once the tau path was fused.
+        if self.dropout_p > 0.0:
+            h = self.dropout(h)
+        out = self.norm(h)
 
         if self.training and self.zoneout > 0.0:
             prev = h_in

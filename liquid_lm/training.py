@@ -111,6 +111,16 @@ SCHEDULE_KEYS = (
     "steps_per_epoch", "grad_accumulation",
     "warmup_steps", "min_lr_ratio", "stage_lr_ratio", "lr", "muon_lr",
     "optimizer", "weight_decay", "muon_scale",
+    # Muon state is grouped by which parameters each optimizer owns, so a scope
+    # change cannot be migrated. validate_schedule_fingerprint skips keys that
+    # are absent from the saved dict, which keeps pre-existing checkpoints
+    # resumable while making a changed scope an explicit error for new ones.
+    "muon_scope",
+    # Shifts the gradient horizon (the first N positions of every subchunk are
+    # unsupervised), so a resume with a different value trains a different
+    # objective under the same step counter. Absent in older checkpoints, which
+    # the skip-absent rule above keeps resumable.
+    "tbptt_warmup",
 )
 
 
@@ -422,20 +432,59 @@ def kd_loss_full(student_logits, teacher_logits, temperature):
     return F.kl_div(log_ps, pt, reduction="none", log_target=False).sum(dim=-1)
 
 
-def kd_loss_topk(student_logits, teacher_logits, temperature, k):
-    """Per-token top-k distillation loss with the KL decomposed by the chain
-    rule (the idea used for LFM2 distillation).
+KD_MODES = ("topk", "dtk", "legacy")
 
-    The teacher's top-k tokens I define a support-matched partition of the
-    vocabulary into {I, "everything else"}:
 
-        KL = KL_bin(P_t || P_s) + P_t * KL( p_t|I  ||  p_s|I )
+def _log1mexp(log_p):
+    """log(1 - p) given log(p), accurate when p -> 0 and when p -> 1."""
+    return torch.log((-torch.expm1(log_p)).clamp_min(torch.finfo(log_p.dtype).tiny))
 
-    where P_t / P_s are the probability masses that teacher / student put on I
-    (binary term: Bernoulli KL), and p|I are the distributions renormalised
-    inside I (conditional term). Student probabilities are full-vocabulary
-    softmax values, so the gradient still pushes the student to concentrate
-    mass on the teacher's top-k. Inputs (N, V) -> output (N,)."""
+
+def _bernoulli_kl(log_pt, log_ps):
+    """KL(Bernoulli(exp(log_pt)) || Bernoulli(exp(log_ps))) in log space."""
+    # exp(-inf) == 0 and log1mexp(-inf) == 0, so a fully saturated teacher
+    # contributes exactly zero instead of producing NaN.
+    log_qt = _log1mexp(log_pt)
+    log_qs = _log1mexp(log_ps)
+    return log_pt.exp() * (log_pt - log_ps) + log_qt.exp() * (log_qt - log_qs)
+
+
+def _weighted_log_ratio(log_p, delta):
+    """p * (log p_t - log p_s), zero wherever the ratio is undefined.
+
+    ``delta`` is -inf only where the teacher assigns exactly zero probability,
+    and ``p`` is then zero too, so the true contribution is zero; the guard
+    keeps 0 * inf from becoming NaN through autograd.
+    """
+    return torch.where(torch.isfinite(delta), log_p.exp() * delta, torch.zeros_like(delta))
+
+
+def kd_loss_topk(student_logits, teacher_logits, temperature, k, mode="topk"):
+    """Per-token top-k distillation loss. Inputs (N, V) -> output (N,).
+
+    ``mode="topk"`` (default) is the exact chain-rule split of KL(p_t || p_s).
+    The teacher's top-k set I and its complement I^c give
+
+        KL =  P_t*log(P_t/P_s) + P_t*KL(p_t|I  || p_s|I )
+                  + Q_t*log(Q_t/Q_s) + Q_t*KL(p_t|I^c || p_s|I^c)
+
+    where P_t, Q_t are the teacher masses inside and outside I and p|I is the
+    renormalised distribution. Because p_t = P_t*q_t on I, the first two terms
+    collapse to ``sum_I p_t*(log p_t - log p_s)``, which is what is evaluated,
+    and likewise for the complement, so the result is an exact KL and its
+    gradient is exact too.
+
+    ``mode="dtk"`` is the LFM2 decoupled-temperature variant: the Bernoulli
+    mass pair stays at T=1 while the head conditional is softened by T and
+    weighted by T^2 * P_t. It is a loss, not a KL, and it is returned already
+    scaled (callers must not apply another T^2).
+
+    ``mode="legacy"`` reproduces the pre-2026-12 formula, whose tail bucket is
+    a bare mass ratio rather than a KL. It can be negative and must not be used
+    for new runs; it exists to resume and to reproduce earlier results.
+    """
+    if mode not in KD_MODES:
+        raise ValueError(f"Unknown KD mode: {mode!r} (expected one of {KD_MODES})")
     s = student_logits.float() / temperature
     t = teacher_logits.float() / temperature
     k = max(1, min(int(k), t.size(-1)))
@@ -450,9 +499,28 @@ def kd_loss_topk(student_logits, teacher_logits, temperature, k):
     # tiny tails in float32; clamping them also removes the student's gradient.
     log_tail_t = torch.logsumexp(log_pt.scatter(-1, idx, float("-inf")), dim=-1)
     log_tail_s = torch.logsumexp(log_ps.scatter(-1, idx, float("-inf")), dim=-1)
-    head_kl = (lt.exp() * (lt - ls)).sum(dim=-1)
-    tail_kl = log_tail_t.exp() * (log_tail_t - log_tail_s)
-    return head_kl + tail_kl
+    if mode == "legacy":
+        head_kl = (lt.exp() * (lt - ls)).sum(dim=-1)
+        tail_kl = log_tail_t.exp() * (log_tail_t - log_tail_s)
+        return head_kl + tail_kl
+    in_head = torch.zeros_like(log_pt, dtype=torch.bool).scatter(-1, idx, True)
+    head = _weighted_log_ratio(lt, lt - ls).sum(dim=-1)
+    delta = log_pt - log_ps
+    tail = _weighted_log_ratio(log_pt, delta).masked_fill(in_head, 0.0).sum(dim=-1)
+    if mode == "topk":
+        return head + tail
+    # DTK: untempered Bernoulli mass plus a tempered, mass-weighted conditional
+    # KL inside the teacher's top-k. Only the head is conditioned on, which is
+    # the reduced-cost form the LFM2 recipe uses.
+    log_pt1 = F.log_softmax(teacher_logits.float(), dim=-1)
+    log_ps1 = F.log_softmax(student_logits.float(), dim=-1)
+    mass = _bernoulli_kl(torch.logsumexp(log_pt1.gather(-1, idx), dim=-1),
+                         torch.logsumexp(log_ps1.gather(-1, idx), dim=-1))
+    log_qt = F.log_softmax(lt, dim=-1)
+    log_qs = F.log_softmax(ls, dim=-1)
+    head_cond = (log_qt.exp() * (log_qt - log_qs)).sum(dim=-1)
+    pt1 = torch.logsumexp(log_pt1.gather(-1, idx), dim=-1).exp()
+    return mass + (temperature ** 2) * pt1 * head_cond
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +827,17 @@ def _run_training(args, device, resources):
     vocab_size = tokenizer.vocab_size
     print(f"[DATA] Tokenizer: {tokenizer.kind} | vocab: {vocab_size}")
 
+    if args.teacher_checkpoint and args.kd_topk > 0 and args.kd_topk >= vocab_size:
+        # kd_loss_topk clamps k to the vocabulary and then falls back to the full
+        # KL, so --kd-mode would be silently ignored: every mode produces the
+        # same loss. Reject it instead of training under a misleading flag.
+        raise ValueError(
+            f"--kd-topk={args.kd_topk} covers the whole vocabulary ({vocab_size}), "
+            "so top-k distillation degenerates to the full KL and --kd-mode has no "
+            f"effect. Use --kd-topk in [1, {vocab_size - 1}] or --kd-topk 0 for "
+            "the full-KL path explicitly."
+        )
+
     if test_split > 0:
         if args.data_split_policy == "legacy_tokens":
             raise ValueError(
@@ -903,7 +982,16 @@ def _run_training(args, device, resources):
         warmup_steps=args.warmup_steps, min_lr_ratio=args.min_lr_ratio,
         stage_split_step=args.epochs * updates_per_epoch if long_epochs > 0 else None,
         stage_lr_ratio=args.stage_lr_ratio,
+        schedule=getattr(args, "lr_schedule", "cosine"),
+        wsd_cooldown_ratio=getattr(args, "wsd_cooldown_ratio", 0.2),
     )
+    if getattr(args, "lr_schedule", "cosine") == "wsd":
+        cooldown_ratio = float(getattr(args, "wsd_cooldown_ratio", 0.2))
+        cooldown_start = total_updates - max(1, int(round(cooldown_ratio * total_updates)))
+        print(
+            f"[SCHED] wsd (experimental): warmup {args.warmup_steps} | stable to update "
+            f"{cooldown_start} | 1-sqrt cooldown to {args.min_lr_ratio:g}"
+        )
 
     amp_dtype = resolve_amp_dtype(device, args.amp)
     scaler = make_grad_scaler(amp_dtype == torch.float16, device)
@@ -1115,16 +1203,21 @@ def _run_training(args, device, resources):
                         kd_weights = (yk_loss.reshape(-1) != IGNORE_INDEX).float()
                         s_flat = logits.reshape(-1, vocab_size)
                         t_flat = t_logits.reshape(-1, vocab_size)
+                        kd_mode = getattr(args, "kd_mode", "topk")
                         if args.kd_topk > 0:
-                            kd_per_token = kd_loss_topk(s_flat, t_flat, T, args.kd_topk)
+                            kd_per_token = kd_loss_topk(
+                                s_flat, t_flat, T, args.kd_topk, mode=kd_mode
+                            )
                         else:
                             kd_per_token = kd_loss_full(s_flat, t_flat, T)
+                        # DTK already applies the LFM2 T^2 scaling internally.
+                        kd_scale = 1.0 if kd_mode == "dtk" and args.kd_topk > 0 else T * T
                         kd_loss_sum = (kd_per_token * kd_weights).sum()
                         kd_loss = kd_loss_sum / kd_weights.sum().clamp(min=1.0)
-                        raw_loss = (1 - args.kd_alpha) * raw_loss + args.kd_alpha * kd_loss * (T * T)
+                        raw_loss = (1 - args.kd_alpha) * raw_loss + args.kd_alpha * kd_loss * kd_scale
                         objective_sum = (
                             (1 - args.kd_alpha) * sum_loss
-                            + args.kd_alpha * kd_loss_sum * (T * T)
+                            + args.kd_alpha * kd_loss_sum * kd_scale
                         )
 
                     loss = objective_sum / max_tokens_per_group

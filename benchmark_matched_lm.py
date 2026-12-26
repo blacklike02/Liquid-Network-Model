@@ -657,6 +657,8 @@ def train_one(arm: str, seed: int, split: dict, sizing: dict, args,
             print(f"[{arm} seed={seed}] step {step}/{total_steps} "
                   f"tokens={tokens_seen:,} val={val_loss:.4f} best={best_val:.4f}")
 
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)  # wall time must include queued GPU work
     train_wall = time.perf_counter() - train_start
 
     # Final train/val losses describe the end-of-training weights; the test
@@ -679,6 +681,8 @@ def train_one(arm: str, seed: int, split: dict, sizing: dict, args,
             device, test_start, test_end, args.eval_batches, amp_dtype, seed=987654,
         )
 
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)  # wall time must include queued GPU work
     total_wall = time.perf_counter() - arm_start
     peak_vram = None
     if device.type == "cuda":
