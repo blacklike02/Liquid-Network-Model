@@ -72,11 +72,12 @@ def _model_signature(model):
                      p.device, p.requires_grad) for p in (*model.parameters(), *model.buffers()))
     settings = ("eps", "min_tau", "multi_tau", "gate_mode", "kernel", "p", "zoneout",
                 "padding", "stride", "dilation", "groups", "padding_mode", "approximate",
-                "_conv_left_pad", "_do_residual", "recurrent_state_count")
+                "_conv_left_pad", "_do_residual", "recurrent_state_count", "chunk_scan")
     modules = tuple((id(m), id(getattr(m.forward, "__func__", m.forward)), m.training,
                      tuple((name, getattr(m, name)) for name in settings if hasattr(m, name)))
                     for m in model.modules())
-    return (tensors, modules, model._kernel, model._sequence_batching, id(model._step_fn),
+    chunk_fns = tuple(id(fn) for fn in getattr(model, "_chunk_scan_fns", ()) if fn is not None)
+    return (tensors, modules, model._kernel, model._sequence_batching, id(model._step_fn), chunk_fns,
             cuda_precision_settings(), cuda_backend_flags(), torch.backends.cudnn.enabled,
             torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic,
             torch.are_deterministic_algorithms_enabled())
@@ -90,6 +91,8 @@ class TrainingCudaGraphs:
     back before executing a real forward; replay failures propagate.
     """
     def __init__(self, model, amp_dtype=None, max_entries=2):
+        if model._has_compiled_chunk_scan():
+            raise ValueError("Training CUDA graphs cannot combine with a compiled chunk scan")
         if next(model.parameters()).device.type != "cuda":
             raise ValueError("Training CUDA graphs require a CUDA model")
         if (not hasattr(torch.cuda, "make_graphed_callables")
@@ -203,6 +206,8 @@ class TrainingCudaGraphs:
             raise ValueError("Call the training graph runner outside an autocast context")
         if model.use_checkpoint or model._step_fn is not None:
             raise ValueError("Training CUDA graphs cannot combine with checkpointing or a compiled step")
+        if model._has_compiled_chunk_scan():
+            raise ValueError("Training CUDA graphs cannot combine with a compiled chunk scan")
         inputs = (tokens, *(hidden or ()))
         if tokens.device.type != "cuda" or tokens.device != next(model.parameters()).device:
             raise ValueError("Training graph inputs must be on the model's CUDA device")

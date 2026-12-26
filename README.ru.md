@@ -741,11 +741,18 @@ GradScaler; `off` или выполнение на CPU отключает сме
 каждом токене, а на таком размере модели тензорным ядрам почти нечего
 ускорять, поэтому смешанная точность не окупается. Правильный выбор для
 обучения этой архитектуры — `--amp off` (fp32); возвращаться к bf16 стоит
-только после того, как шаг LTC будет слит в одно ядро.
+только после того, как слитый полный LTC-шаг покажет выигрыш всей модели.
 
 ### torch.compile (`--compile`)
 
-Компилируется только один рекуррентный шаг (`_step_impl`), а не вся модель.
+Для последовательного обучения и генерации компилируется только рекуррентный
+шаг (`_step_impl`), а не вся модель. Для подходящего Torch LTC обучения с
+`chunk_scan > 1` флаг `--compile` вместо этого компилирует
+`forward_sequence_chunked` для каждой ячейки; подготовка входных весов и финальная
+нормализация остаются снаружи. Triton, checkpointed и training-CUDA-graph пути
+не используют этот скомпилированный chunk-вызов. Прогрев покрывает начальное
+состояние и detached carried-state layout производственного пути; неожиданные
+формы или layout используют eager fallback.
 Режимы: `default`, `reduce-overhead` (CUDA Graphs) и `max-autotune` (не
 рекомендуется для таких малых матриц: медленно и часто без выигрыша). Если
 компиляция не удалась, программа откатывается на `default`, а затем на
@@ -793,7 +800,18 @@ python benchmark_training_graphs.py --state-carry 4 --grad-accumulation 2 --pair
 Парный замер включает смену резидентных батчей, границы памяти, masked CE,
 AMP/scaler, accumulation, clipping, fused AdamW, scheduler и EMA. Затраты первого
 вызова записываются отдельно; загрузка, оценка и сохранение чекпоинтов исключены.
-Условия и ограничения приведены в [CONTRIBUTING](CONTRIBUTING.md).
+Условия и ограничения приведены в [CONTRIBUTING](CONTRIBUTING.md). Добавь
+`--chunk-scan`, чтобы явно измерить batched scan-путь.
+
+Для замеров batch/accumulation с фиксированным числом токенов
+`benchmark_training_batch.py` удерживает `batch × grad_accumulation × seq_len`
+постоянным для каждого случая (4096 при `--seq-len 64` по умолчанию, иначе
+`64 × seq_len`) и отделяет warm graph timings от холодного capture. Опциональный
+eager control использует тот же бюджет токенов:
+
+```powershell
+python benchmark_training_batch.py --pairs 3 --warmup 1 --eager-control --output runs/training_graphs/batch_accumulation.json
+```
 
 ### Gradient checkpointing (`--grad-checkpoint`)
 
@@ -984,6 +1002,13 @@ dropout, zoneout и поведение нормализации сохранен
 Для FP16/BF16 сохранено округление PyTorch при сложении и промежуточных
 операциях backward tanh; побитовое совпадение разных бэкендов не обещается.
 
+При `chunk_scan > 1` Triton также предоставляет opt-in explicit affine-scan
+forward/backward. Коэффициентные проекции, tau-математика и внешний chunk-цикл
+остаются в Torch; это ядро скана, а не слитый полный LTC-шаг. Используется
+явная recurrence вместо ассоциации Hillis–Steele в Torch, поэтому округление
+FP16/BF16 может отличаться, а неподдерживаемые layout используют Torch-путь.
+Перед использованием замеров проверяй outputs и gradients всей модели.
+
 Для ячеек CfC есть отдельное объединённое Triton-ядро (closed-form forward
 и backward первого порядка одним запуском каждое, явный выбор только для
 CfC с автоматическим откатом на Torch). На RTX 5050 Laptop оно дало ~2×
@@ -1138,7 +1163,7 @@ python benchmark_gpu_resources.py --probe-training-graph --output runs/gpu_resou
 |---|---|---|
 | `--device` | `auto` | `auto`, `cpu`, `cuda`, `cuda:1`, … |
 | `--amp` | `auto` | `auto`, `fp16`, `bf16`, `off` |
-| `--compile` | выключено | Компилировать рекуррентный шаг |
+| `--compile` | выключено | Компилировать рекуррентный шаг; для подходящего Torch LTC chunk-frozen обучения — chunked cell path (неожиданные формы/layout используют eager fallback) |
 | `--cuda-graphs` / `--no-cuda-graphs` | выключено | Кэш полного шага CUDA-генерации/чата; несовместим с `--compile` |
 | `--train-cuda-graphs` / `--no-train-cuda-graphs` | выключено | Экспериментальные forward/backward-графы обучения; несовместим с `--compile` и `--grad-checkpoint` |
 | `--compile-mode` | `default` | `default`, `reduce-overhead`, `max-autotune` |
@@ -1438,6 +1463,8 @@ liquid_lm/
 ├── job_control.py            # сохранение и остановка на границе эпохи
 ├── job_process.py            # управление деревьями процессов Windows и POSIX
 ├── layers.py                 # liquid-ячейки, нормализация, память и ядро Triton
+├── associative.py            # экспериментальная ассоциативная память с вентилем новизны
+├── diagnostics.py            # синтетические задачи MQAR/Copy/Parity для диагностики
 ├── model.py                  # LiquidLanguageModel, генерация и чекпоинты
 ├── optim.py                  # AdamW, Muon и планировщики скорости обучения
 ├── tokenizer.py              # посимвольный и byte-level BPE-токенизаторы
@@ -1454,13 +1481,20 @@ tests/
 ├── test_recurrent_depth.py   # общие веса, отдельные состояния и число проходов
 ├── test_unattended_jobs.py   # автономное завершение, дедлайны, отмена и остановка
 ├── test_triton_fusions.py    # активации, округление AMP и шаги оптимизатора
+├── test_chunk_scan_compile.py # parity/layout/fallback компиляции chunk-scan
+├── test_chunk_scan_triton.py # forward/backward affine-scan и fallback
+├── test_diagnostics.py       # контракты MQAR/Copy/Parity и целостность разметки
+├── test_lr_schedule.py       # интерполяция warmup/cosine/WSD
+├── test_tau_fusion.py        # fused multi-tau формула и эквивалентность chunked scan
 └── check_triton_mixed.py     # отдельная проверка Triton mixed dtype/full-model
 benchmark_model.py            # CPU forward/backward, генерация и KD
 benchmark_gpu.py              # синхронизированные CPU/CUDA/Triton/compiled замеры
 benchmark_cuda_graphs.py      # парные замеры полной генерации eager/CUDA Graphs
 benchmark_training_graphs.py  # парные обновления с TBPTT, AMP, маской loss и EMA
+benchmark_training_batch.py   # fixed-token batch/accumulation benchmark для training graphs
 benchmark_triton_tail.py       # отдельный LTC tail forward/backward
 benchmark_matched_lm.py       # сравнение языковых моделей при равных параметрах/токенах
+benchmark_cpu_inference.py    # prefill/decode и доля CPU-диспетчеризации, int8
 .github/workflows/
 └── tests.yml                 # матрица CPU-тестов + CUDA-тесты на self-hosted runner
 ```

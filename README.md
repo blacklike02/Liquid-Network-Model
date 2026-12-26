@@ -727,13 +727,18 @@ against 220 ms — and generation shows the same ordering (177 ms vs 131 ms).
 The recurrent step converts its state every token, and at this model size the
 tensor cores have almost nothing to accelerate, so mixed precision does not pay
 for itself. `--amp off` (fp32) is the better default for training this
-architecture; revisit only after the LTC step is fused into one kernel.
+architecture; revisit only after a fused full LTC step demonstrates a
+full-model win.
 
 ### torch.compile (`--compile`)
 
-Only one recurrent step (`_step_impl`) is compiled, not the whole model.
-Input-weight preparation and the final normalization run outside that step;
-the latter is batched across time before readout.
+For sequential training and generation, only the recurrent step (`_step_impl`)
+is compiled, not the whole model. For eligible Torch LTC training with
+`chunk_scan > 1`, `--compile` instead compiles `forward_sequence_chunked` per
+cell; input-weight preparation and final normalization remain outside.
+Triton, checkpointed and training-CUDA-graph paths do not select this compiled
+chunk callable. Warmup covers the production initial and detached carried
+state layouts; unseen shapes or layouts use the eager fallback.
 Modes are `default`, `reduce-overhead` (CUDA Graphs), and `max-autotune` (not
 recommended for these small matrices because it is slow and often provides no
 benefit). If compilation fails, the program falls back to `default` and then
@@ -781,6 +786,17 @@ The paired benchmark includes changing resident batches, memory boundaries,
 masked CE, AMP/scaler, accumulation, clipping, fused AdamW, scheduling and EMA.
 It reports first-use costs separately and excludes loading/evaluation/checkpoint
 I/O. See [CONTRIBUTING](CONTRIBUTING.md) for measured conditions and scope.
+Add `--chunk-scan` to measure the batched scan path explicitly.
+
+For fixed-token batch/accumulation measurements, `benchmark_training_batch.py`
+keeps `batch × grad_accumulation × seq_len` constant for every case (4096 with
+the default `--seq-len 64`, otherwise `64 × seq_len`) and reports warm graph
+timings separately from cold capture. Its optional eager control uses the same
+token budget:
+
+```powershell
+python benchmark_training_batch.py --pairs 3 --warmup 1 --eager-control --output runs/training_graphs/batch_accumulation.json
+```
 
 ### Gradient checkpointing (`--grad-checkpoint`)
 
@@ -968,6 +984,13 @@ parameters, checkpoint keys, dropout, zoneout and normalization behavior.
 FP16/BF16 additions and intermediate tanh-backward operations retain PyTorch's
 rounding; the implementation does not claim bitwise equivalence across backends.
 
+For `chunk_scan > 1`, Triton also provides an opt-in explicit affine-scan
+forward/backward. Coefficient projections, tau math and the outer chunk loop
+remain Torch; this is a scan kernel, not a fused full LTC step. It uses an
+explicit recurrence rather than the Torch Hillis–Steele association, so
+low-precision rounding can differ and unsupported layouts use the Torch path.
+Validate full-model outputs and gradients before using its timings.
+
 CfC cells have a dedicated fused Triton kernel (closed-form forward and
 first-order backward in one launch each, explicit CfC-only selection with
 automatic Torch fallback). On RTX 5050 Laptop it measured ~2x full-model
@@ -1121,7 +1144,7 @@ The training backend has its separate `--train-cuda-graphs` flag described above
 |---|---|---|
 | `--device` | `auto` | `auto`, `cpu`, `cuda`, `cuda:1`, … |
 | `--amp` | `auto` | `auto`, `fp16`, `bf16`, `off` |
-| `--compile` | disabled | Compile recurrent step |
+| `--compile` | disabled | Compile the recurrent step; for eligible Torch LTC chunk-frozen training, compile the chunked cell path (unseen shapes/layouts use eager fallback) |
 | `--cuda-graphs` / `--no-cuda-graphs` | disabled | Cached whole-token CUDA generation/chat; incompatible with `--compile` |
 | `--train-cuda-graphs` / `--no-train-cuda-graphs` | disabled | Experimental model forward/backward training graphs; incompatible with `--compile` and `--grad-checkpoint` |
 | `--compile-mode` | `default` | `default`, `reduce-overhead`, `max-autotune` |
@@ -1417,6 +1440,7 @@ liquid_lm/
 ├── job_process.py            # owned subprocess trees on Windows and POSIX
 ├── layers.py                 # liquid cells, native normalization, chunk memory, Triton kernel
 ├── associative.py            # experimental innovation-gated recurrent memory
+├── diagnostics.py              # synthetic MQAR/Copy/Parity diagnostic tasks
 ├── model.py                  # LiquidLanguageModel, generation and checkpoint I/O
 ├── optim.py                  # AdamW, Muon, schedulers
 ├── tokenizer.py              # character and byte-level BPE tokenizers
@@ -1436,18 +1460,25 @@ tests/
 ├── test_memory_benchmarks.py # overwrite/query labels and ablation initialization
 ├── test_memory_language_benchmark.py # vocabulary and held-out split boundaries
 ├── test_compute_schedule.py   # batching, projection/AMP parity and compiled step
+├── test_chunk_scan_compile.py # chunk-scan compile parity, layouts and fallback
+├── test_chunk_scan_triton.py  # affine-scan forward/backward and fallback
 ├── test_triton_fusions.py    # fused activations, AMP rounding and optimizer parity
+├── test_diagnostics.py       # MQAR/Copy/Parity contracts and label integrity
+├── test_lr_schedule.py       # warmup/cosine/WSD schedule interpolation
+├── test_tau_fusion.py        # fused multi-tau formula and chunked-scan equivalence
 └── check_triton_mixed.py     # standalone mixed-dtype/full-model Triton checks
 benchmark_model.py            # CPU forward/backward, generation and KD
 benchmark_gpu.py              # synchronized CPU/CUDA/Triton/compiled comparisons
 benchmark_cuda_graphs.py      # paired complete-generation eager/CUDA Graph timings
 benchmark_training_graphs.py  # paired training updates with TBPTT, AMP, masking and EMA
+benchmark_training_batch.py   # fixed-token batch/accumulation training-graph benchmark
 benchmark_triton_tail.py       # isolated LTC tail forward/backward
 benchmark_innovation.py       # synthetic associative recall with parameter control
 benchmark_memory_validation.py # ablations, overwrite/query tasks and time budgets
 benchmark_memory_language.py  # fixed-budget language comparison on supplied text
 benchmark_compute.py          # paired before/after compute schedule and A/A control
 benchmark_matched_lm.py       # matched-parameter/token language-model comparison
+benchmark_cpu_inference.py    # CPU prefill/decode dispatch share and int8 quantization
 .github/workflows/
 └── tests.yml                 # CPU matrix + self-hosted CUDA test workflow
 ```

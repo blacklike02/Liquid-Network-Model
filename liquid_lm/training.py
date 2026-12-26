@@ -1025,9 +1025,15 @@ def _run_training(args, device, resources):
     if args.compile and args.kernel == "triton":
         print("[COMPILE] Skipping torch.compile: --kernel triton uses the eager recurrent step.")
     elif args.compile:
-        ok, mode_used = model.enable_compiled_step(args.compile_mode, batch_size=args.batch_size)
+        ok, mode_used = model.enable_compiled_step(
+            args.compile_mode, batch_size=args.batch_size,
+            seq_len=getattr(args, "seq_len", 128), amp_dtype=amp_dtype,
+        )
         if ok:
-            print(f"[COMPILE] Recurrent step compiled (mode={mode_used}).")
+            if model._has_compiled_chunk_scan():
+                print(f"[COMPILE] Chunk-frozen scan compiled per cell (mode={mode_used}).")
+            else:
+                print(f"[COMPILE] Recurrent step compiled (mode={mode_used}).")
         else:
             print("[COMPILE] torch.compile failed — continuing in eager mode.")
     if getattr(args, "sequence_batching", False):

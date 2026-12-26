@@ -39,6 +39,7 @@ def main():
     parser.add_argument("--memory-dim", type=int, default=64)
     parser.add_argument("--ffn-mult", type=float, default=0)
     parser.add_argument("--recurrent-passes", type=int, default=1)
+    parser.add_argument("--chunk-scan", type=int, default=1)
     parser.add_argument("--regularized", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--sequence-batching", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--identical-control", action="store_true")
@@ -49,7 +50,8 @@ def main():
     if not torch.cuda.is_available():
         parser.error("CUDA is required")
     if min(args.batch_size, args.seq_len, args.state_carry, args.grad_accumulation,
-           args.hidden_size, args.layers, args.vocab_size, args.recurrent_passes, args.pairs) < 1:
+           args.hidden_size, args.layers, args.vocab_size, args.recurrent_passes,
+           args.chunk_scan, args.pairs) < 1:
         parser.error("dimensions and measured pairs must be positive")
     if min(args.warmup, args.memory_slots, args.memory_dim, args.ffn_mult) < 0:
         parser.error("warmup, memory dimensions and ffn-mult must be nonnegative")
@@ -80,7 +82,7 @@ def main():
             args.vocab_size, args.hidden_size, args.hidden_size, args.layers,
             dropout=.05 if args.regularized else 0, zoneout=.1 if args.regularized else 0,
             memory_slots=args.memory_slots, memory_dim=args.memory_dim, ffn_mult=args.ffn_mult,
-            recurrent_passes=args.recurrent_passes).to(device)
+            recurrent_passes=args.recurrent_passes, chunk_scan=args.chunk_scan).to(device)
         native.set_sequence_batching(args.sequence_batching)
         if native.set_kernel(args.kernel) != args.kernel:
             raise RuntimeError("Requested kernel is unavailable")

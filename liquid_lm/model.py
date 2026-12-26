@@ -54,6 +54,37 @@ def _time_slices(sequence):
     return sequence.unbind(dim=1)
 
 
+def _compile_with_mode(fn, mode, backend=None):
+    kwargs = {"dynamic": False, "mode": mode}
+    if backend is not None:
+        kwargs["backend"] = backend
+    return torch.compile(fn, **kwargs)
+
+
+def _chunk_scan_layout(tensors):
+    """Static tensor properties used to select a compiled chunk graph.
+
+    Strides and autograd flags matter here: carried raw states are detached
+    ``raw[:, -1]`` views, while initial states are contiguous parameter views.
+    Keep device at index 2 for the diagnostic device check below.
+    """
+    return tuple(
+        None if tensor is None else (
+            tuple(tensor.shape), tensor.dtype, tensor.device,
+            tuple(tensor.stride()), tensor.requires_grad,
+        )
+        for tensor in tensors
+    )
+
+
+def _chunk_autocast_signature(device):
+    try:
+        enabled = torch.is_autocast_enabled(device.type)
+        return enabled, torch.get_autocast_dtype(device.type) if enabled else None
+    except (AttributeError, RuntimeError, TypeError):
+        return False, None
+
+
 def clone_float_state(model):
     return {
         k: v.detach().clone()
@@ -269,6 +300,10 @@ class LiquidLanguageModel(nn.Module):
         # Store only an optional compiled override. A bound method here creates
         # a self-cycle and delays releasing model tensors until cyclic GC runs.
         self._step_fn = None
+        # Plain runtime callables, never submodules: compiled chunk graphs must
+        # not add parameters, buffers, checkpoint keys or architecture metadata.
+        self._chunk_scan_fns = [None] * num_layers
+        self._chunk_scan_compile_signatures = [None] * num_layers
         self._sequence_batching = False
         self._kernel = "torch"
         self._init_cuda_graph_runtime()
@@ -288,11 +323,15 @@ class LiquidLanguageModel(nn.Module):
         state = super().__getstate__()
         # Captured graphs/locks are runtime resources, not portable model state.
         state = {**state, "_cuda_graph_runner": None, "_cuda_graph_signature": None,
-                 "_cuda_graph_failed_signature": None, "_cuda_graph_lock": None}
+                 "_cuda_graph_failed_signature": None, "_cuda_graph_lock": None,
+                 "_chunk_scan_fns": [None] * getattr(self, "num_layers", 0),
+                 "_chunk_scan_compile_signatures": [None] * getattr(self, "num_layers", 0)}
         return state
 
     def __setstate__(self, state):
         super().__setstate__(state)
+        self._chunk_scan_fns = [None] * self.num_layers
+        self._chunk_scan_compile_signatures = [None] * self.num_layers
         self._init_cuda_graph_runtime(state.get("_cuda_graphs_enabled", False))
 
     def clear_cuda_graph_cache(self):
@@ -308,6 +347,8 @@ class LiquidLanguageModel(nn.Module):
         with self._cuda_graph_lock:
             if enabled and self._step_fn is not None:
                 raise ValueError("CUDA Graphs and a compiled step are separate inference backends")
+            if enabled and self._has_compiled_chunk_scan():
+                raise ValueError("CUDA Graphs and a compiled chunk scan are separate inference backends")
             self.clear_cuda_graph_cache()
             self._cuda_graphs_enabled = bool(enabled)
 
@@ -332,6 +373,9 @@ class LiquidLanguageModel(nn.Module):
             return None
         if self._step_fn is not None:
             self._cuda_graph_fallback("compiled step is active", None)
+            return None
+        if self._has_compiled_chunk_scan():
+            self._cuda_graph_fallback("compiled chunk scan is active", None)
             return None
         generator = torch.cuda.default_generators[hidden[0].device.index]
         if not all(hasattr(generator, name) for name in ("graphsafe_get_state", "graphsafe_set_state", "clone_state")):
@@ -370,6 +414,7 @@ class LiquidLanguageModel(nn.Module):
         with lock if lock is not None else nullcontext():
             if lock is not None:
                 self.clear_cuda_graph_cache()
+            self._clear_chunk_scan_compile()
             return super()._apply(fn, recurse=recurse)
 
     def set_sequence_batching(self, enabled: bool) -> None:
@@ -380,6 +425,29 @@ class LiquidLanguageModel(nn.Module):
         """
         self._sequence_batching = bool(enabled)
         self.clear_cuda_graph_cache()
+
+    def _clear_chunk_scan_compile(self):
+        """Drop compiled chunk graphs and their static-shape metadata."""
+        count = getattr(self, "num_layers", 0)
+        self._chunk_scan_fns = [None] * count
+        self._chunk_scan_compile_signatures = [None] * count
+
+    def _has_compiled_chunk_scan(self) -> bool:
+        return any(fn is not None for fn in getattr(self, "_chunk_scan_fns", ()))
+
+    def _chunk_scan_compile_eligible(self) -> bool:
+        """Whether the Torch chunk-frozen training path may use compiled graphs."""
+        return (
+            self.chunk_scan > 1
+            and self.gate_mode == "ltc"
+            and not self.use_checkpoint
+            and self._kernel == "torch"
+            and all(
+                cell.gate_mode == "ltc" and cell.chunk_scan == self.chunk_scan
+                and getattr(cell, "kernel", "torch") == "torch"
+                for cell in self.cells
+            )
+        )
 
     def _can_batch_sequence(self, seq_len: int) -> bool:
         # Chunk scan (>1) is a training-forward-only sequence path: it needs
@@ -425,6 +493,7 @@ class LiquidLanguageModel(nn.Module):
         for cell in self.cells:
             cell.kernel = actual
         self._kernel = actual
+        self._clear_chunk_scan_compile()
         self.clear_cuda_graph_cache()
         return actual
 
@@ -464,6 +533,229 @@ class LiquidLanguageModel(nn.Module):
 
     def enable_compiled_step(
         self, mode: str = "default", batch_size: int = 2, inference: bool = False,
+        seq_len: int | None = None, amp_dtype=None, backend=None,
+    ) -> tuple[bool, str | None]:
+        """Opt into compiled recurrent execution without changing model state.
+
+        Training with the eligible Torch LTC chunk-frozen path compiles one
+        ``forward_sequence_chunked`` callable per cell. Other callers retain the
+        original compiled ``_step_impl`` path, including generation/chat.
+        ``seq_len`` and ``amp_dtype`` describe the production chunk warmup;
+        ``backend`` is available for bounded tests such as ``backend='eager'``.
+        """
+        if not hasattr(torch, "compile"):
+            return False, None
+        if self._cuda_graphs_enabled:
+            raise ValueError("Disable CUDA Graphs before compiling the recurrent step")
+        if self.chunk_scan > 1 and self.gate_mode == "ltc" and (
+            self._kernel == "triton"
+            or any(getattr(cell, "kernel", "torch") == "triton" for cell in self.cells)
+        ):
+            return False, None
+        if not inference and self._chunk_scan_compile_eligible():
+            return self._enable_compiled_chunk_scan(
+                mode, batch_size, seq_len, amp_dtype, backend,
+            )
+        return self._enable_compiled_step_legacy(mode, batch_size, inference, backend)
+
+    def _chunk_scan_config(self, cell):
+        return (
+            self._kernel, self.gate_mode, self.chunk_scan,
+            cell.gate_mode, getattr(cell, "kernel", "torch"), cell.chunk_scan,
+            cell.multi_tau, cell.min_tau,
+            getattr(cell, "_tau_shift_src", None), getattr(cell, "_tau_offset_src", None),
+            id(cell), tuple(id(parameter) for parameter in cell.parameters()),
+        )
+
+    def _enable_compiled_chunk_scan(
+        self, mode, batch_size, seq_len, amp_dtype, backend,
+    ) -> tuple[bool, str | None]:
+        """Compile and backward-warm each cell on the production chunk shape."""
+        device = next(self.parameters()).device
+        b = max(1, int(batch_size))
+        t = max(1, int(seq_len)) if seq_len is not None else max(8, 2 * self.chunk_scan)
+        was_training = self.training
+        previous_grads = [
+            (parameter, parameter.grad.detach().clone() if parameter.grad is not None else None)
+            for parameter in self.parameters()
+        ]
+        last_error: str | None = None
+        self._clear_chunk_scan_compile()
+        try:
+            self.train()
+            modes = [mode] if mode == "default" else [mode, "default"]
+            for try_mode in modes:
+                try:
+                    self.zero_grad(set_to_none=True)
+                    compiled_fns = []
+                    signatures = []
+                    for cell in self.cells:
+                        compiled = _compile_with_mode(
+                            cell.forward_sequence_chunked, try_mode, backend,
+                        )
+                        signature = None
+                        carried_dtype = None
+                        for iteration in range(3):
+                            with torch.enable_grad():
+                                context = (
+                                    torch.autocast(device_type=device.type, dtype=amp_dtype)
+                                    if amp_dtype is not None else nullcontext()
+                                )
+                                with context:
+                                    dtype = cell.x_proj.weight.dtype
+                                    # Warm both production state forms: a
+                                    # contiguous trainable initial state and a
+                                    # detached non-contiguous raw[:, -1] carry.
+                                    # The latter also carries the AMP raw dtype.
+                                    state_dtype = (
+                                        carried_dtype
+                                        if iteration == 1 and carried_dtype is not None
+                                        else dtype
+                                    )
+                                    x = torch.zeros(
+                                        b, t, cell.input_size, device=device, dtype=dtype,
+                                    )
+                                    if iteration == 1:
+                                        h = torch.zeros(
+                                            b, t, self.hidden_size, device=device, dtype=state_dtype,
+                                        )[:, -1]
+                                        h.requires_grad_(False)
+                                    else:
+                                        h = torch.zeros(
+                                            b, self.hidden_size, device=device, dtype=state_dtype,
+                                            requires_grad=True,
+                                        )
+                                    projection = cell.input_projection_weights()
+                                    xp, tx = cell.precompute_x(x, projection)
+                                    fused_w, fused_b = cell.fused_h_weights()
+                                    if torch.is_autocast_enabled(device.type):
+                                        target = torch.get_autocast_dtype(device.type)
+                                        fused_w = (
+                                            fused_w.to(target)
+                                            if fused_w is not None and fused_w.dtype != target
+                                            else fused_w
+                                        )
+                                        fused_b = (
+                                            fused_b.to(target)
+                                            if fused_b is not None and fused_b.dtype != target
+                                            else fused_b
+                                        )
+                                    mix_w = (
+                                        F.softmax(cell.tau_mix, dim=0)
+                                        if cell.multi_tau else None
+                                    )
+                                    raw = compiled(
+                                        h, xp, tx, 1.0, fused_w, fused_b, mix_w,
+                                        self.chunk_scan,
+                                    )
+                                    if signature is None:
+                                        signature = {
+                                            "layouts": set(),
+                                            "config": self._chunk_scan_config(cell),
+                                            "autocast": _chunk_autocast_signature(device),
+                                            "dt": 1.0,
+                                        }
+                                    signature["layouts"].add(_chunk_scan_layout(
+                                        (h, xp, tx, fused_w, fused_b, mix_w)
+                                    ))
+                                    if iteration == 0:
+                                        carried_dtype = raw.dtype
+                                # Backward is deliberately outside autocast, as in
+                                # the training loop. Recompute packed weights on
+                                # every iteration because backward consumes graphs.
+                                raw.float().square().mean().backward()
+                        compiled_fns.append(compiled)
+                        signatures.append(signature)
+                    self.zero_grad(set_to_none=True)
+                    self._chunk_scan_fns = compiled_fns
+                    self._chunk_scan_compile_signatures = signatures
+                    return True, try_mode
+                except Exception as exc:
+                    self._clear_chunk_scan_compile()
+                    last_error = f"[{try_mode}] {type(exc).__name__}: {exc}"
+                    continue
+            if last_error:
+                print(f"[COMPILE] Причина: {last_error}")
+            return False, None
+        finally:
+            self.zero_grad(set_to_none=True)
+            for parameter, grad in previous_grads:
+                parameter.grad = grad
+            if was_training:
+                self.train()
+            else:
+                self.eval()
+
+    def _get_chunk_scan_fn(
+        self, layer, cell, state, xp, tx, fused_w, fused_b, mix_w, dt, chunk_scan,
+    ):
+        """Return a compiled cell callable only for its warmed static layout."""
+        fns = getattr(self, "_chunk_scan_fns", ())
+        if chunk_scan != self.chunk_scan or layer >= len(fns) or fns[layer] is None:
+            return None
+        if not self._chunk_scan_compile_eligible():
+            self._clear_chunk_scan_compile()
+            return None
+        fn = fns[layer]
+        signatures = getattr(self, "_chunk_scan_compile_signatures", ())
+        signature = signatures[layer] if layer < len(signatures) else None
+        # Private callers may install a compiled callable directly. It remains
+        # guarded by the eager fallback below; normal compilation always records
+        # a signature and gets the stricter static-layout checks.
+        if signature is None:
+            return fn
+        if signature["config"] != self._chunk_scan_config(cell):
+            self._clear_chunk_scan_compile()
+            return None
+        if not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
+            return None
+        if _chunk_autocast_signature(state.device) != signature["autocast"]:
+            return None
+        try:
+            dt_matches = float(dt) == signature["dt"]
+        except (TypeError, ValueError):
+            dt_matches = False
+        if not dt_matches:
+            return None
+        tensors = (state, xp, tx, fused_w, fused_b, mix_w)
+        layout = _chunk_scan_layout(tensors)
+        if layout in signature["layouts"]:
+            return fn
+        known_devices = {
+            item[2] for warmed in signature["layouts"] for item in warmed
+            if item is not None
+        }
+        current_devices = {tensor.device for tensor in tensors if tensor is not None}
+        if not current_devices <= known_devices:
+            self._clear_chunk_scan_compile()
+            return None
+        # Unseen shapes (including chunk tails) and un-warmed dtype variants
+        # stay eager. The production and carried-state layouts were both
+        # forward+backward warmed, so AMP does not enter an untested graph.
+        return None
+
+    def _forward_chunk_scan(
+        self, layer, cell, state, xp, tx, dt, fused_w, fused_b, mix_w, chunk_scan,
+    ):
+        args = (state, xp, tx, dt, fused_w, fused_b, mix_w, chunk_scan)
+        compiled = self._get_chunk_scan_fn(
+            layer, cell, state, xp, tx, fused_w, fused_b, mix_w, dt, chunk_scan,
+        )
+        if compiled is not None:
+            try:
+                return compiled(*args)
+            except Exception as exc:
+                self._clear_chunk_scan_compile()
+                warnings.warn(
+                    f"torch.compile chunk scan failed for layer {layer}; "
+                    f"using eager: {type(exc).__name__}: {exc}",
+                    RuntimeWarning, stacklevel=2,
+                )
+        return cell.forward_sequence_chunked(*args)
+
+    def _enable_compiled_step_legacy(
+        self, mode: str = "default", batch_size: int = 2, inference: bool = False,
+        backend=None,
     ) -> tuple[bool, str | None]:
         """Compiles the recurrent step. inference=False — warm-up in train mode
         with backward (for training); inference=True — warm-up in eval mode under
@@ -490,9 +782,7 @@ class LiquidLanguageModel(nn.Module):
             modes = [mode] if mode == "default" else [mode, "default"]
             for try_mode in modes:
                 try:
-                    compiled = torch.compile(
-                        self._step_impl, dynamic=False, mode=try_mode
-                    )
+                    compiled = _compile_with_mode(self._step_impl, try_mode, backend)
                     for _ in range(3):
                         hidden = self.initial_hidden(b, device)
                         if inference:
@@ -739,8 +1029,9 @@ class LiquidLanguageModel(nn.Module):
             if use_chunk_scan:
                 # Raw states (B, T, H); apply the cell's norm/dropout/zoneout
                 # contract over the sequence, mirroring LiquidCell.forward.
-                raw = cell.forward_sequence_chunked(
-                    state, xp, tx, dt, fused_w, fused_b, mix_w, chunk_scan)
+                raw = self._forward_chunk_scan(
+                    layer, cell, state, xp, tx, dt, fused_w, fused_b, mix_w, chunk_scan,
+                )
                 out_seq = cell.norm(cell.dropout(raw))
                 if self.training and cell.zoneout > 0.0:
                     prev = torch.cat(

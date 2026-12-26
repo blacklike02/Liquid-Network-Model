@@ -35,6 +35,9 @@ relevant parts of `CONTRIBUTING.md` before changing behavior.
 - `liquid_lm/model.py`: model, generation, architecture metadata, checkpoint I/O.
 - `liquid_lm/layers.py`: LTC/CfC cells, RMSNorm, FFNs, chunk memory, Triton kernels.
 - `liquid_lm/associative.py`: experimental innovation-gated associative memory.
+- `liquid_lm/diagnostics.py`: synthetic MQAR/Copy/Parity task generation for
+  recurrent-cell and memory diagnostics; not imported by training. MQAR keys
+  are sampled without replacement so every query has exactly one correct value.
 - `liquid_lm/training.py`, `optim.py`: training, evaluation, KD, optimizers.
 - `liquid_lm/data.py`, `tokenizer.py`: corpus loading, split policy, tokenization.
 - `liquid_lm/inference.py`: generation and interactive chat.
@@ -141,6 +144,13 @@ git diff --check
 - Unattended controller verification on **21 October 2026**: 140/140 passed on
   CUDA; CPU passed 115 with the same 25 expected skips. Detached completion and
   a disposable CUDA BF16/Triton train-to-graph-generation recipe also passed.
+- Full-suite verification on **26 December 2026**: 220/220 tests passed on the
+  same RTX 5050/PyTorch 2.11.0+cu128 environment (system Python 3.12),
+  including the diagnostics/MQAR contract tests after keys were sampled without
+  replacement; the CPU-only suite was not rerun after that change. One
+  CUDA-graph capture test was flaky in an earlier run (1-ulp mismatch) and
+  passed on an isolated rerun. These are historical results, not evidence that
+  a later change was tested.
 
 ## Unattended training and agent usage
 

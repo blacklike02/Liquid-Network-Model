@@ -246,7 +246,12 @@ def build_parser():
 
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--amp", type=str, choices=["auto", "fp16", "bf16", "off"], default="auto")
-    parser.add_argument("--compile", action="store_true")
+    parser.add_argument(
+        "--compile", action="store_true",
+        help="Opt in to torch.compile for recurrent steps and eligible Torch LTC "
+             "chunk-frozen scans. Unseen shapes/layouts use eager fallback; "
+             "Triton keeps its eager path.",
+    )
     parser.add_argument("--cuda-graphs", action=argparse.BooleanOptionalAction, default=False,
                         help="Cache complete one-token CUDA inference graphs, including chunk memory. "
                              "For generation/chat only; sampling stays eager. Incompatible with --compile "

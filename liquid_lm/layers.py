@@ -607,18 +607,198 @@ def validate_retired_architecture(ode_unfolds=1, ode_solver="euler", wiring="den
                              "Use the earlier repository revision for this checkpoint.")
 
 
-def _affine_scan(a: torch.Tensor, b: torch.Tensor, h0: torch.Tensor) -> torch.Tensor:
-    """Inclusive scan of h_t = a_t * h_{t-1} + b_t over dim 1 (Hillis-Steele).
+_AFFINE_SCAN_BLOCK = 128
 
-    a, b: (B, T, H); h0: (B, H). Returns (B, T, H). Pair composition
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _affine_scan_kernel(
+        a_ptr, b_ptr, h0_ptr, out_ptr,
+        n_elements, T, H,
+        A0, A1, A2, B0, B1, B2, H0, H1,
+        BLOCK: tl.constexpr,
+    ):
+        """Explicit inclusive recurrence, one vector of independent channels."""
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        row = offs // H
+        col = offs - row * H
+        h = tl.load(
+            h0_ptr + row * H0 + col * H1, mask=mask, other=0.0
+        ).to(tl.float32)
+        D = out_ptr.dtype.element_ty
+        for t in range(0, T):
+            av = tl.load(
+                a_ptr + row * A0 + t * A1 + col * A2,
+                mask=mask, other=0.0,
+            ).to(tl.float32)
+            bv = tl.load(
+                b_ptr + row * B0 + t * B1 + col * B2,
+                mask=mask, other=0.0,
+            ).to(tl.float32)
+            # Round each operation in the tensor dtype for FP16/BF16. This is
+            # an explicit recurrence, not the Torch Hillis-Steele association;
+            # low-precision results can therefore differ by rounding order.
+            h = (av * h).to(D).to(tl.float32)
+            h = (h + bv).to(D).to(tl.float32)
+            tl.store(
+                out_ptr + (row * T + t) * H + col,
+                h.to(D), mask=mask,
+            )
+
+    @triton.jit
+    def _affine_scan_backward_kernel(
+        a_ptr, h0_ptr, out_ptr, grad_ptr,
+        grad_a_ptr, grad_b_ptr, grad_h0_ptr,
+        n_elements, T, H,
+        A0, A1, A2, H0, H1,
+        BLOCK: tl.constexpr,
+    ):
+        """Reverse adjoint recurrence for first-order a, b and h0 gradients."""
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        row = offs // H
+        col = offs - row * H
+        adj = tl.full((BLOCK,), 0.0, tl.float32)
+        D = grad_a_ptr.dtype.element_ty
+        for i in range(0, T):
+            t = T - 1 - i
+            g = tl.load(
+                grad_ptr + (row * T + t) * H + col,
+                mask=mask, other=0.0,
+            ).to(tl.float32)
+            # adj is d(loss)/d(h_t), including all later output consumers.
+            adj = adj + g
+            av = tl.load(
+                a_ptr + row * A0 + t * A1 + col * A2,
+                mask=mask, other=0.0,
+            ).to(tl.float32)
+            previous_t = tl.maximum(t - 1, 0)
+            previous = tl.load(
+                out_ptr + (row * T + previous_t) * H + col,
+                mask=mask, other=0.0,
+            ).to(tl.float32)
+            initial = tl.load(
+                h0_ptr + row * H0 + col * H1, mask=mask, other=0.0
+            ).to(tl.float32)
+            previous = tl.where(t == 0, initial, previous)
+            tl.store(
+                grad_a_ptr + (row * T + t) * H + col,
+                (adj * previous).to(D), mask=mask,
+            )
+            tl.store(
+                grad_b_ptr + (row * T + t) * H + col,
+                adj.to(D), mask=mask,
+            )
+            adj = adj * av
+        # The final adjoint is d(loss)/d(h0), after consuming a_0.
+        tl.store(grad_h0_ptr + row * H + col, adj.to(D), mask=mask)
+
+
+def _affine_scan_triton_supported(a, b, h0) -> bool:
+    """Conservative gate for the scan-only CUDA/Triton implementation."""
+    if not _TRITON_AVAILABLE:
+        return False
+    if a.shape != b.shape or a.dim() != 3:
+        return False
+    if h0.shape != a.shape[:1] + a.shape[2:]:
+        return False
+    if a.dtype != b.dtype or a.dtype != h0.dtype:
+        return False
+    if a.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return False
+    if not (a.is_cuda and b.is_cuda and h0.is_cuda):
+        return False
+    if a.device != b.device or a.device != h0.device:
+        return False
+    if a.layout != torch.strided or b.layout != torch.strided or h0.layout != torch.strided:
+        return False
+    if a.size(1) < 1 or a.numel() == 0:
+        return False
+    # Explicit strides support ordinary views (including chunk-final states),
+    # but negative-stride and other unusual layouts stay on the Torch path.
+    for tensor in (a, b, h0):
+        if any(stride < 0 for stride in tensor.stride()):
+            return False
+    return True
+
+
+def _affine_scan_triton(a: torch.Tensor, b: torch.Tensor, h0: torch.Tensor) -> torch.Tensor:
+    """Run the explicit Triton recurrence; autograd is supplied separately."""
+    batch, steps, hidden = a.shape
+    out = torch.empty((batch, steps, hidden), device=a.device, dtype=a.dtype)
+    block = _AFFINE_SCAN_BLOCK
+    grid = (triton.cdiv(batch * hidden, block),)
+    _affine_scan_kernel[grid](
+        a, b, h0, out, batch * hidden, steps, hidden,
+        *a.stride(), *b.stride(), *h0.stride(), BLOCK=block,
+        enable_fp_fusion=False,
+    )
+    return out
+
+
+class _AffineScanAutograd(torch.autograd.Function):
+    """Triton affine scan with first-order gradients for all three inputs."""
+
+    @staticmethod
+    def forward(ctx, a, b, h0):
+        out = _affine_scan_triton(a, b, h0)
+        # The output supplies h_{t-1} for grad_a; h0 handles the first step.
+        ctx.save_for_backward(a, b, h0, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        a, b, h0, out = ctx.saved_tensors
+        if grad_output is None:
+            return torch.zeros_like(a), torch.zeros_like(b), torch.zeros_like(h0)
+        batch, steps, hidden = a.shape
+        grad_a = torch.empty(a.shape, device=a.device, dtype=a.dtype)
+        grad_b = torch.empty(a.shape, device=a.device, dtype=a.dtype)
+        grad_h0 = torch.empty(h0.shape, device=h0.device, dtype=h0.dtype)
+        # Backward only needs a contiguous upstream gradient; input strides are
+        # passed explicitly so noncontiguous chunk states remain supported.
+        grad_output = grad_output.to(out.dtype).contiguous()
+        block = _AFFINE_SCAN_BLOCK
+        grid = (triton.cdiv(batch * hidden, block),)
+        _affine_scan_backward_kernel[grid](
+            a, h0, out, grad_output, grad_a, grad_b, grad_h0,
+            batch * hidden, steps, hidden, *a.stride(), *h0.stride(),
+            BLOCK=block, enable_fp_fusion=False,
+        )
+        return grad_a, grad_b, grad_h0
+
+
+def _affine_scan_triton_autograd(a, b, h0):
+    if not _affine_scan_triton_supported(a, b, h0):
+        return _affine_scan(a, b, h0)
+    if torch.is_grad_enabled():
+        return _AffineScanAutograd.apply(a, b, h0)
+    return _affine_scan_triton(a, b, h0)
+
+
+def _affine_scan(
+    a: torch.Tensor, b: torch.Tensor, h0: torch.Tensor, use_triton: bool = False,
+) -> torch.Tensor:
+    """Inclusive scan of h_t = a_t * h_{t-1} + b_t over dim 1.
+
+    a, b: (B, T, H); h0: (B, H). Returns (B, T, H). The default Torch
+    implementation is the functional Hillis-Steele scan: pair composition
     (a2, b2) ∘ (a1, b1) = (a2*a1, a2*b1 + b2) is associative, so log2(T)
     functional doubling steps replace the sequential loop. Updates are
     functional (cat-based) to keep autograd exact; T=1 reduces to a*h0 + b.
+
+    ``use_triton=True`` opts into the explicit CUDA/Triton recurrence and its
+    first-order backward. Unsupported dtypes, devices, shapes, or layouts use
+    the Torch implementation instead.
     """
     if a.shape != b.shape or a.dim() != 3:
         raise ValueError("_affine_scan expects a, b with equal (B, T, H) shape")
     if h0.shape != a.shape[:1] + a.shape[2:]:
         raise ValueError("_affine_scan expects h0 with shape (B, H)")
+    if use_triton and _affine_scan_triton_supported(a, b, h0):
+        return _affine_scan_triton_autograd(a, b, h0)
     A, Bv = a, b
     offset = 1
     while offset < a.size(1):
@@ -946,7 +1126,10 @@ class LiquidCell(nn.Module):
             xp_c, tx_c = xp[:, start:start + C], tx[:, start:start + C]
             decay, candidate = self._ltc_coeffs_from_frozen(
                 state, xp_c, tx_c, sub_dt, fused_w, fused_b, mix_w)
-            states_c = _affine_scan(decay, (1.0 - decay) * candidate, state)
+            states_c = _affine_scan(
+                decay, (1.0 - decay) * candidate, state,
+                use_triton=self.kernel == "triton",
+            )
             chunks.append(states_c)
             state = states_c[:, -1]
         return torch.cat(chunks, dim=1)

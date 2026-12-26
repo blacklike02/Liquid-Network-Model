@@ -59,6 +59,8 @@ module layout:
 - `benchmark_matched_lm.py`: matched-parameter/token language-model comparison
   (intended CLI: `--data`, `--params-target`, `--tokens`, `--seed`, `--output`);
   see [Reproducing results](#reproducing-results).
+- `benchmark_cpu_inference.py`: CPU prefill/decode dispatch-share measurement
+  and dynamic int8 quantization speed/quality cost.
 - `benchmark_model.py`: CPU training/backward, generation and KD microbenchmarks.
 - `benchmark_gpu.py`: synchronized CPU/CUDA training and generation comparisons.
 - `benchmark_compute.py`: adjacent alternating pairs against the previous
@@ -73,6 +75,10 @@ module layout:
 - `research_liquid.py`: context/tau diagnostics, matched-token training-horizon
   experiments and compatible checkpoint averaging.
 - `liquid_lm/associative.py`: experimental innovation-gated matrix memory.
+- `liquid_lm/diagnostics.py` and `tests/test_diagnostics.py`: synthetic
+  MQAR/Copy/Parity task generation and contract tests for recurrent-cell and
+  memory diagnostics; MQAR keys are sampled without replacement so every
+  supervised query has exactly one correct value.
 - `benchmark_innovation.py`: on-the-fly associative recall with shared-weight,
   matched-data baseline and FFN parameter controls.
 - `tests/test_innovation_memory.py`: equations, causality, state carry,
@@ -93,9 +99,16 @@ module layout:
 - `benchmark_cuda_graphs.py`: paired full-generation timings with first-use
   capture overhead reported separately.
 - `benchmark_training_graphs.py`: paired TBPTT/AMP/optimizer/EMA steps with
-  changing resident inputs, cold costs, numerical checks and graph A/A control.
+  changing resident inputs, cold costs, numerical checks and graph A/A control;
+  `--chunk-scan` selects the batched scan path.
+- `benchmark_training_batch.py`: fixed-token batch/accumulation benchmark with
+  cold capture reported separately and an optional budget-matched eager control.
 - `tests/test_training_graphs.py`: carried memory, gradient accumulation,
   AMP overflow, RNG, cache lifecycle, failed capture and native CLI round trips.
+- `tests/test_chunk_scan_compile.py`: compiled chunk parity, static layouts,
+  carried states, invalidation and eager fallback.
+- `tests/test_chunk_scan_triton.py`: affine-scan outputs, all input gradients,
+  noncontiguous inputs, partial chunks and Torch fallback.
 
 ## Tests and reproducible measurements
 
@@ -325,7 +338,17 @@ $env:TORCHINDUCTOR_CACHE_DIR=Join-Path (Get-Location) 'runs/inductor_cache'
 $env:TORCHINDUCTOR_COMPILE_THREADS='1'
 python benchmark_gpu.py --device cuda --compile --cases train_realistic16 generate128 --precisions fp32 --threads 1 --warmup 3 --repeats 7 --output runs/benchmark_compile.json
 python benchmark_triton_tail.py --device cuda --batch-size 64 --hidden-size 384 --dtype fp32 --warmup 20 --iterations 100
+python -m unittest discover -s tests -p 'test_chunk_scan_*.py' -v
+python benchmark_training_graphs.py --kernel torch --no-regularized --no-sequence-batching --precisions fp32 --chunk-scan 16 --pairs 3 --warmup 1 --output runs/training_graphs/chunk16.json
+python benchmark_training_batch.py --pairs 3 --warmup 1 --eager-control --output runs/training_graphs/batch_accumulation.json
 ```
+
+The chunk-scan tests cover compiled static layouts/carried states and the
+Triton affine-scan forward/backward, including partial chunks and noncontiguous
+inputs. The batch benchmark keeps `B × accumulation × seq_len` constant per
+update (4096 with the default `seq_len=64`, otherwise `64 × seq_len`); its eager
+control has the same budget. These are bounded synthetic benchmarks, not long
+training or language-quality evaluations.
 
 `--compile` and `--kernel triton` are separate benchmark modes. To compare AMP,
 use `--precisions fp32 bf16 fp16` for eager/Triton and `--precisions fp32 bf16`
